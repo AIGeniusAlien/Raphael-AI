@@ -136,8 +136,8 @@
         trail.appendChild(details);
       }
       holder.appendChild(trail);
-      if(source.status==='approved' && source.discovery_provenance.provider==='pubmed')
-        exactPubmedControl(holder,source,expected,session);
+      if(source.status==='approved' && ['pubmed','clinvar','clinicaltrials'].includes(source.discovery_provenance.provider))
+        exactSourceControl(holder,source,expected,session);
     }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
@@ -283,7 +283,7 @@
     $('genomics-resources').replaceChildren();
     for(const resource of data.resources){const row=element('p');const link=sourceLink(resource.url);link.textContent=resource.name;row.append(link,document.createTextNode(' — '+resource.notice));$('genomics-resources').append(row);}
   }
-  function comparisonControl(row,provider,item,expected,sourceOverride=null) {
+  function comparisonControl(row,provider,item,expected,sourceOverride=null,detailGeneration=null) {
     const linked=(sourceOverride?[sourceOverride]:loadedSources).find(source=>source.status==='approved' && source.url===item.url
       && source.discovery_provenance?.provider===provider && source.discovery_provenance.record.id===item.id);
     if(!linked)return;
@@ -301,7 +301,7 @@
     let busy=false,recorded=false;
     check.addEventListener('change',()=>{button.disabled=busy||recorded||!check.checked;});
     button.addEventListener('click',()=>action(async()=>{
-      if(generation!==expected||!check.checked||busy||recorded)return;
+      if(generation!==expected||(detailGeneration!==null&&sourceGeneration!==detailGeneration)||!check.checked||busy||recorded)return;
       busy=true;button.disabled=true;
       try {
         const result=await api(`/knowledge/sources/${linked.id}/observations`,{
@@ -310,7 +310,7 @@
         if(generation!==expected)return;
         recorded=true;
         if(result.status!=='approved'){$('results').replaceChildren();$('citation').replaceChildren();}
-        $('source-detail').replaceChildren();
+        if(detailGeneration===null||sourceGeneration===detailGeneration)$('source-detail').replaceChildren();
         await loadSources();
         if(generation!==expected)return;
         status(result.observation.outcome==='metadata_changed_quarantined'
@@ -322,32 +322,43 @@
     }));
     block.appendChild(button);row.appendChild(block);
   }
-  function exactPubmedControl(holder,source,detailGeneration,session) {
+  function exactSourceControl(holder,source,detailGeneration,session) {
+    const provider=source.discovery_provenance.provider;
+    const config={
+      pubmed:['Exact PubMed publication-type check','Check this stored PMID','Check the stored PMID, even if it no longer appears in topic discovery. The lookup reveals metadata only; a missing notice does not establish source currency.','pubmed-check'],
+      clinvar:['Exact ClinVar variation check','Check this stored ClinVar variation','Check the stored variation identifier. Reported accession metadata is not a classification, source withdrawal or patient-specific interpretation.','registry-check'],
+      clinicaltrials:['Exact ClinicalTrials.gov study check','Check this stored NCT identifier','Check the stored study identifier. Reported status and results availability are not proof of safety, efficacy, approval or eligibility. An unavailable study does not establish withdrawal.','registry-check'],
+    }[provider];
+    if(!config)return;
     const block=element('section');
-    block.appendChild(element('h4','Exact PubMed publication-type check'));
-    block.appendChild(element('p','Check the stored PMID, even if it no longer appears in topic discovery. The lookup reveals metadata only; a missing notice does not establish source currency.'));
-    const button=element('button','Check this stored PMID');button.type='button';
+    block.appendChild(element('h4',config[0]));
+    block.appendChild(element('p',config[2]));
+    const button=element('button',config[1]);button.type='button';
     button.disabled=!discoveryEnabled;
     const output=element('div');block.append(button,output);holder.appendChild(block);
     button.addEventListener('click',()=>action(async()=>{
       if(!discoveryEnabled||discoveryBusy||sourceGeneration!==detailGeneration||generation!==session)return;
       discoveryBusy=true;button.disabled=true;updateDiscoveryControls();output.replaceChildren();
       try {
-        const data=await api(`/knowledge/sources/${source.id}/pubmed-check`,{version_sha256:source.version_sha256});
+        const data=await api(`/knowledge/sources/${source.id}/${config[3]}`,{version_sha256:source.version_sha256});
         if(sourceGeneration!==detailGeneration||generation!==session)return;
         const item=data.records?.[0];
-        if(data.observation_only!==true||data.provider!=='pubmed'||data.indexed!==false||data.clinical_evidence!==false
+        if(data.observation_only!==true||data.provider!==provider||data.specialty!==source.discovery_provenance.topic||data.indexed!==false||data.clinical_evidence!==false
             ||data.records?.length!==1||item?.id!==source.discovery_provenance.record.id||item.url!==source.url
             ||typeof item.discovery_receipt!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(item.discovery_receipt))
           throw new Error('Unexpected exact metadata response; no observation displayed.');
         output.appendChild(element('p',data.notice+' Retrieved '+data.retrieved_at+'.'));
         output.appendChild(element('h4',item.title));
         output.appendChild(sourceLink(item.url));
-        output.appendChild(element('p','Reported publication types: '+item.publication_types_reported.join(', ')));
-        if(item.status==='excluded_publication_type_concern')
-          output.appendChild(element('p','Publication-type concern reported by PubMed: '+item.publication_type_concerns_reported.join(', ')+'. Review the original record; no automated clinical determination.','warning'));
+        if(provider==='pubmed'){
+          output.appendChild(element('p','Reported publication types: '+item.publication_types_reported.join(', ')));
+          if(item.status==='excluded_publication_type_concern')
+            output.appendChild(element('p','Publication-type concern reported by PubMed: '+item.publication_type_concerns_reported.join(', ')+'. Review the original record; no automated clinical determination.','warning'));
+        }
+        if(provider==='clinvar')output.appendChild(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+' · Original record and classification review required.'));
+        if(provider==='clinicaltrials')output.appendChild(element('p','Registry-reported status: '+item.overall_status_reported+' · Last update: '+(item.last_update_post_date_reported||'Unavailable')+' · Results reported: '+(typeof item.has_results_reported!=='boolean'?'Unknown':item.has_results_reported?'Yes':'No')));
         output.appendChild(element('p','Observed metadata SHA-256: '+item.metadata_sha256,'meta'));
-        comparisonControl(output,'pubmed',item,session,source);
+        comparisonControl(output,provider,item,session,source,detailGeneration);
       } finally {
         discoveryBusy=false;button.disabled=!discoveryEnabled;updateDiscoveryControls();
       }

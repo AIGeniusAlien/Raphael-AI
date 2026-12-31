@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const state = { user: null, patients: [], patient: null, conversations: [], conversation: null, version: 0, threadVersion: 0, sessionEpoch: 0, patientsRequest: 0, authBusy: false, logoutUnconfirmed: false };
+  const state = { user: null, patients: [], patient: null, conversations: [], conversation: null, version: 0, threadVersion: 0, sessionEpoch: 0, patientsRequest: 0, authBusy: false, logoutUnconfirmed: false, sessionInitializing: true };
   const byId = id => document.getElementById(id);
   const clinician = () => state.user?.role === 'clinician';
   const snapshot = () => ({ epoch: state.sessionEpoch, version: state.version,
@@ -44,6 +44,11 @@
     clearChart();
     byId('patients').replaceChildren();
     byId('workspace').hidden = true;
+    byId('role-landing').hidden = true;
+    byId('intelligence-link').hidden = true;
+    byId('patient-ai-link').hidden = true;
+    byId('role-heading').textContent = '';
+    byId('role-intro').textContent = '';
     byId('login-panel').hidden = false;
     byId('logout').hidden = true;
     byId('session-label').textContent = '';
@@ -106,6 +111,11 @@
 
   async function enter(user, expectedEpoch) {
     if (state.sessionEpoch !== expectedEpoch) return false;
+    if (!user || !['patient', 'clinician', 'org_admin'].includes(user.role)) {
+      clearSession();
+      status('This account is not authorized for a supported development workspace.', true);
+      return false;
+    }
     state.sessionEpoch += 1;
     clearChart();
     state.user = user;
@@ -125,8 +135,13 @@
     byId('knowledge-link').hidden = !clinician();
     byId('jobs-link').hidden = !clinician();
     byId('procedures-link').hidden = !(clinician() || user.role === 'patient');
+    byId('role-heading').textContent = clinician() ? 'Your clinical workspace' : 'Your health workspace';
+    byId('role-intro').textContent = clinician()
+      ? 'Start with Raphael conversations, then review authorized charts, evidence, documentation and care coordination.'
+      : 'Start with health education, or review your own records, approved notes and authorized sharing.';
     byId('intelligence-link').hidden = !clinician();
-    byId('patient-ai-link').hidden = clinician();
+    byId('patient-ai-link').hidden = user.role !== 'patient';
+    byId('role-landing').hidden = false;
     byId('chart-access-link').hidden = clinician();
     byId('notes-explanation').textContent = clinician()
       ? 'Draft notes require your explicit review and approval before a patient account can view them. Approval here is a development workflow, not a qualified electronic signature.'
@@ -138,6 +153,7 @@
   }
 
   async function login() {
+    if (state.sessionInitializing) throw new Error('Wait for the session check to finish.');
     if (state.logoutUnconfirmed) throw new Error('Complete server sign-out before changing accounts.');
     if (state.authBusy) throw new Error('Wait for the current sign-in or sign-out request to finish.');
     const credentials = { tenant: byId('tenant').value.trim(), username: byId('username').value.trim(), password: byId('password').value, otp: byId('otp')?.value || '' };
@@ -340,6 +356,8 @@
   }
 
   async function boot() {
+    byId('login-panel').hidden = true;
+    status('Checking your session…');
     bindForm('login-form', login);
     bindForm('patient-form', async () => {
       if (!clinician()) return;
@@ -385,13 +403,20 @@
     byId('logout').addEventListener('click', () => action(logout));
     let pendingSignOut = false;
     try { pendingSignOut = window.sessionStorage.getItem('raphael-signout-pending') === '1'; } catch (_) {}
-    if (pendingSignOut) { await logout(); return; }
-    const epoch = state.sessionEpoch;
-    try { await enter(await api('/session'), epoch); }
-    catch (error) {
-      if (state.sessionEpoch !== epoch && error.epoch !== state.sessionEpoch) return;
-      if (state.sessionEpoch === epoch) clearSession();
-      if (error.message !== 'Authentication required.') status(error.message, true);
+    try {
+      if (pendingSignOut) { await logout(); return; }
+      const epoch = state.sessionEpoch;
+      try {
+        const user = await api('/session');
+        state.sessionInitializing = false; // Session lookup complete; chart loading may continue.
+        if (await enter(user, epoch)) status('');
+      } catch (error) {
+        if (state.sessionEpoch !== epoch && error.epoch !== state.sessionEpoch) return;
+        if (state.sessionEpoch === epoch) clearSession();
+        status(error.status === 401 ? '' : error.message, error.status !== 401);
+      }
+    } finally {
+      state.sessionInitializing = false;
     }
   }
 

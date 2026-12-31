@@ -363,3 +363,48 @@ test('reload with pending sign-out retries invalidation before restoring any pat
   assert.equal(elements.get('workspace').hidden,true);
   assert.equal(storage['raphael-signout-pending'],undefined);
 });
+
+test('authenticated role entry prioritizes the correct conversation workspace and clears it on sign out', async () => {
+  for (const [user,visible,hidden,heading] of [[physician,'intelligence-link','patient-ai-link','Your clinical workspace'], [patientUser,'patient-ai-link','intelligence-link','Your health workspace']]) {
+    const routes = {...recordRoutes(user), 'POST /api/dev/logout':{data:{ok:true}}};
+    const {api,elements} = await controller(routes);
+    assert.equal(elements.get('role-landing').hidden,false);
+    assert.equal(elements.get(visible).hidden,false);
+    assert.equal(elements.get(hidden).hidden,true);
+    assert.equal(elements.get('role-heading').textContent,heading);
+    await api.logout();
+    assert.equal(elements.get('role-landing').hidden,true);
+    assert.equal(elements.get('intelligence-link').hidden,true);
+    assert.equal(elements.get('patient-ai-link').hidden,true);
+    assert.equal(elements.get('role-heading').textContent,'');
+  }
+});
+
+test('unknown authenticated role never receives a patient or clinician workspace or record request', async () => {
+  const {api,elements,calls} = await controller({'GET /api/dev/session':{data:{...physician,role:'unknown'}}});
+  assert.equal(api.state.user,null);
+  assert.equal(elements.get('workspace').hidden,true);
+  assert.equal(elements.get('role-landing').hidden,true);
+  assert.match(elements.get('status').textContent,/not authorized/);
+  assert.deepEqual(calls.map(call=>call.path),['/api/dev/session']);
+});
+
+test('initial session check completes before the user can enter credentials', async () => {
+  let finish;
+  const session = new Promise(resolve => { finish = resolve; });
+  const {api,elements,calls} = await controller({
+    'GET /api/dev/session': () => session,
+    'POST /api/dev/login': {data:physician},
+    'GET /api/dev/patients': {data:[]},
+  },false);
+  assert.equal(elements.get('login-panel').hidden,true);
+  await assert.rejects(api.login(), /session check/);
+  assert.equal(calls.length,1);
+  finish({status:401,data:{detail:'Development login required.'}});
+  await api.ready;
+  assert.equal(elements.get('login-panel').hidden,false);
+  assert.equal(elements.get('status').textContent,'');
+  elements.get('password').value='example-only';
+  await api.login();
+  assert.equal(api.state.user.role,'clinician');
+});

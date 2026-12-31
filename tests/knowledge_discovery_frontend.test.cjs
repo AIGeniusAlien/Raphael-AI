@@ -105,3 +105,29 @@ test('unexpected clinical-evidence response or revoked session never displays ca
     }
   }
 });
+
+test('candidate binding is explicit, locks canonical URL, never submits an excerpt, and can be removed',async()=>{
+  const candidate={...result,receipt_ttl_seconds:900,records:[{...result.records[0],discovery_receipt:'a'.repeat(43)}]};
+  const c=controller(true,()=>({status:200,data:candidate}));
+  await turn();c.select('clinicaltrials');c.submit();await turn();
+  const row=c.elements.get('discovery-results').children[0];
+  const bind=row.children.find(item=>item.textContent==='Bind metadata to authorized excerpt');
+  assert.ok(bind);
+  assert.equal(c.elements.get('url').value,'');
+  c.elements.get('content').value='Unsaved previous excerpt';
+  bind.listeners.click();await turn();
+  assert.match(c.elements.get('status').textContent,/Clear the previous/);
+  assert.equal(c.elements.get('url').value,'');
+  c.elements.get('content').value='';
+  bind.listeners.click();await turn();
+  assert.equal(c.elements.get('url').value,candidate.records[0].url);
+  assert.equal(c.elements.get('url').readOnly,true);
+  assert.ok(c.elements.get('intake-provenance').textContent.includes('NCT00000001'));
+  assert.ok(!c.elements.get('intake-provenance').textContent.includes('a'.repeat(43)));
+  assert.equal(c.elements.get('permission').checked,undefined);
+  assert.equal(c.elements.get('content').value,'');
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+  c.elements.get('clear-provenance').listeners.click();
+  assert.equal(c.elements.get('url').readOnly,false);
+  assert.match(c.elements.get('intake-provenance').textContent,/Manual excerpt/);
+});

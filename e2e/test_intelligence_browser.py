@@ -172,8 +172,45 @@ class IntelligenceBrowserTests(unittest.TestCase):
                                     page.screenshot(path=str(output/(name+'-documentation.png')),full_page=False)
                                     page.evaluate('window.scrollTo(0,0)')
                                 page.set_viewport_size({'width':1440,'height':1000})
-                            page.locator('#note').fill('Physician edited synthetic SOAP note.');page.locator('#save-note').click();expect(page.locator('#note-status')).to_contain_text('Version 4')
-                            page.once('dialog',lambda dialog:dialog.accept());page.locator('#approve').click();expect(page.locator('#note-status')).to_contain_text('approved');expect(page.locator('#audit')).to_contain_text('approve_active_note')
+                            # Deliberately hold the save request: approval cannot race
+                            # ahead of a durable, displayed draft/version and audit refresh.
+                            session_id=page.locator('#session-id').input_value()
+                            save_url='**/api/dev/intelligence/sessions/'+session_id+'/notes'
+                            pending_save=[]
+                            page.route(save_url,lambda route:pending_save.append(route),times=1)
+                            page.locator('#note').fill('Physician edited synthetic SOAP note.')
+                            expect(page.locator('#approve')).to_be_disabled()
+                            page.locator('#save-note').click()
+                            page.wait_for_function("() => document.querySelector('#save-note').disabled")
+                            expect(page.locator('#approve')).to_be_disabled()
+                            # A held route has no database side effect yet.
+                            self.assertEqual(context.request.get('/api/dev/intelligence/sessions/'+session_id).json()['notes'][-1]['version'],3)
+                            deadline=time.monotonic()+5
+                            while not pending_save and time.monotonic()<deadline:
+                                page.wait_for_timeout(25)
+                            self.assertTrue(pending_save,'Edited note POST was not issued')
+                            with page.expect_response(lambda response:response.url.endswith('/sessions/'+session_id+'/notes') and response.request.method=='POST') as saved:
+                                pending_save[0].continue_()
+                            self.assertEqual(saved.value.status,200,saved.value.text())
+                            expect(page.locator('#note-status')).to_contain_text('Version 4 · draft')
+                            expect(page.locator('#approve')).to_be_enabled()
+                            # Declining does not mutate or publish. Accepting is bound
+                            # to the exact saved version, not a subsequently read one.
+                            page.once('dialog',lambda dialog:dialog.dismiss());page.locator('#approve').click()
+                            expect(page.locator('#approve')).to_be_enabled()
+                            self.assertEqual(context.request.get('/api/dev/intelligence/sessions/'+session_id).json()['notes'][-1]['status'],'draft')
+                            page.once('dialog',lambda dialog:dialog.accept())
+                            with page.expect_response(lambda response:response.url.endswith('/sessions/'+session_id+'/approve')) as approved:
+                                page.locator('#approve').click()
+                            self.assertEqual(approved.value.status,200,approved.value.text())
+                            self.assertEqual(approved.value.request.post_data_json['expected_version'],4)
+                            expect(page.locator('#note-status')).to_contain_text('approved')
+                            expect(page.locator('#audit')).to_contain_text('approve_active_note')
+                            expect(page.locator('#approve')).to_be_disabled()
+                            persisted=context.request.get('/api/dev/intelligence/sessions/'+session_id).json()['notes'][-1]
+                            self.assertEqual(persisted['content'],'Physician edited synthetic SOAP note.')
+                            self.assertEqual(persisted['status'],'approved')
+                            self.assertIsNotNone(persisted['published_note_id'])
                             session_id=page.locator('#session-id').input_value();page.locator('#stop-session').click();expect(page.locator('#voice-status')).to_contain_text('consent revoked')
                             page.reload();expect(page.locator('#intelligence')).to_be_visible();page.locator('#session-id').fill(session_id);page.locator('#resume').click();expect(page.locator('#note')).to_have_value('Physician edited synthetic SOAP note.');expect(page.locator('#note-status')).to_contain_text('approved')
                             pending=[]

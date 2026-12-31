@@ -45,7 +45,7 @@
     const container=$('documentation-fields');if(!container)return;container.replaceChildren();$('generate-note').textContent=(documentationFormats[$('format').value]||[]).length?'Prepare clinician document':'Update transcript template';
     for(const name of documentationFormats[$('format').value]||[]){
       const label=node('label',name.replaceAll('_',' ').replace(/\b[a-z]/g,c=>c.toUpperCase())+' — clinician input'),input=node('textarea','');
-      input.id='document-field-'+name;input.maxLength=2000;input.oninput=()=>{state.structuredDirty=true;};label.htmlFor=input.id;container.append(label,input);
+      input.id='document-field-'+name;input.maxLength=2000;input.oninput=()=>{state.structuredDirty=true;state.noteRevision=(state.noteRevision||0)+1;syncNoteControls();};label.htmlFor=input.id;container.append(label,input);
     }
   }
   function capturedFields(){const fields={};for(const name of documentationFormats[$('format').value]||[]){const value=$('document-field-'+name)?.value.trim();if(value)fields[name]={text:value,chart_entry_ids:[],transcript_segment_ids:[]};}return fields;}
@@ -158,7 +158,7 @@
   async function selectThread(id) {
     if(state.busy)throw new Error('Stop generation before changing conversations.');
     await releaseEncounterSessionBeforeNavigation();
-    state.epoch++;state.attachmentSelected.clear();state.attachmentPreview=null;$('attachments-section').hidden=true;$('attachment-preview').replaceChildren();$('attachment-ai-consent').checked=false;state.session=null;state.sessionPatientId=null;state.version=0;state.dirty=false;$('note').value='';$('transcript').textContent='';$('audit').replaceChildren();$('versions').replaceChildren();$('note-status').textContent='';$('session-id').value='';$('consent').checked=false;state.structuredDirty=false;documentFields();
+    state.epoch++;state.attachmentSelected.clear();state.attachmentPreview=null;$('attachments-section').hidden=true;$('attachment-preview').replaceChildren();$('attachment-ai-consent').checked=false;state.session=null;state.noteReview=null;state.sessionPatientId=null;state.version=0;state.dirty=false;$('note').value='';$('transcript').textContent='';$('audit').replaceChildren();$('versions').replaceChildren();$('note-status').textContent='';$('session-id').value='';$('consent').checked=false;state.structuredDirty=false;documentFields();syncNoteControls();
     const epoch=state.epoch;
     const thread=await api('/intelligence/threads/'+id);
     if(epoch!==state.epoch)return;
@@ -221,19 +221,103 @@
       if(!controller.signal.aborted&&active())throw error;if(active())status('Generation stopped.');}finally{if(state.controller===controller){$('attachment-ai-consent').checked=false;state.busy=false;state.generation=null;state.controller=null;$('cancel').disabled=true;$('send').disabled=false;$('retry').disabled=false;}}
   }
   async function cancel(){voice.stop();try{if(state.generation)await api('/intelligence/generations/'+encodeURIComponent(state.generation)+'/cancel',{});}finally{state.controller?.abort();state.busy=false;state.generation=null;$('cancel').disabled=true;$('send').disabled=false;status('Generation stopped.');} }
-  async function loadSession(){if(!state.session)throw new Error('Start or resume a documentation session.');const session=state.session,epoch=state.epoch;const s=await api('/intelligence/sessions/'+session);if(session!==state.session||epoch!==state.epoch)return null;if(!s.consent)voice.stop();state.sessionPatientId=String(s.patient_id);$('transcript').textContent=s.segments.map(v=>v.origin+': '+v.content).join('\n');$('consent').checked=!!s.consent;const latest=s.notes.at(-1);state.version=latest?.version||0;if(!state.dirty){$('note').value=latest?.content||'';if(latest)$('format').value=latest.format;if(!state.structuredDirty){documentFields();const fields=latest?.source_snapshot?JSON.parse(latest.source_snapshot).clinician_fields||{}:{};for(const [key,field] of Object.entries(fields)){const input=$('document-field-'+key);if(input)input.value=field.text;}}}$('note-status').textContent=latest?'Version '+latest.version+' · '+latest.status:'';$('versions').replaceChildren();for(const v of s.notes){const b=node('button','View version '+v.version+' · '+v.status);b.onclick=()=>{status('Historical note: '+v.content);};$('versions').append(b);}const audit=await api('/intelligence/sessions/'+session+'/audit');if(session!==state.session||epoch!==state.epoch)return null;$('audit').replaceChildren(...audit.map(e=>node('p',e.created_at+' · '+e.event)));return s;}
-  async function updateNote(edited=false){if(!state.session)throw new Error('Start a documentation session.');if(state.dirty&&!edited)throw new Error('Preserve your edits: save or merge them explicitly.');const session=state.session,epoch=state.epoch;const body={expected_version:state.version,format:$('format').value,fields:edited?{}:capturedFields()};if(edited)body.content=$('note').value;const note=await api('/intelligence/sessions/'+session+'/notes',body);if(session!==state.session||epoch!==state.epoch)return;state.version=note.version;state.dirty=false;state.structuredDirty=false;await loadSession();}
-  let segmentQueue=Promise.resolve();
-  function appendSegment(content,origin){const session=state.session,epoch=state.epoch;segmentQueue=segmentQueue.catch(()=>{}).then(async()=>{if(!session||!$('consent').checked||session!==state.session||epoch!==state.epoch)throw new Error('Recording consent/session is not active.');await api('/intelligence/sessions/'+session+'/segments',{content,origin});await loadSession();if(session!==state.session||epoch!==state.epoch)return;if(!state.dirty)await updateNote();});return segmentQueue;}
+  // One documentation write at a time. A pending transcript, save, or
+  // review refresh must never move the version behind an approval click.
+  let noteQueue=Promise.resolve(), notePending=0, noteRead=0;
+  function syncNoteControls(){
+    const review=state.noteReview, matching=!!review&&review.session===state.session&&review.epoch===state.epoch&&review.version===state.version;
+    const busy=notePending>0||(state.noteLoading?.session===state.session&&state.noteLoading?.epoch===state.epoch);
+    for(const id of ['append','generate-note','save-note'])$(id).disabled=busy;
+    $('approve').disabled=busy||!matching||review.status!=='draft'||!!state.dirty||!!state.structuredDirty;
+  }
+  function queueNoteWork(fn,allowQueue=false){
+    if(!allowQueue&&(notePending||(state.noteLoading?.session===state.session&&state.noteLoading?.epoch===state.epoch)))throw new Error('Wait for the current documentation update to finish.');
+    notePending++;syncNoteControls();
+    const next=noteQueue.then(fn);
+    // A rejected operation must not poison the queue. Keep its error visible
+    // to the original caller, and release controls only after refresh completes.
+    noteQueue=next.catch(()=>{});
+    return next.finally(()=>{notePending--;syncNoteControls();});
+  }
+  async function loadSession(){
+    if(!state.session)throw new Error('Start or resume a documentation session.');
+    const session=state.session,epoch=state.epoch,read=++noteRead;
+    const current=()=>session===state.session&&epoch===state.epoch&&read===noteRead;
+    state.noteReview=null;state.noteLoading={session,epoch,read};syncNoteControls();
+    try{
+      const s=await api('/intelligence/sessions/'+session);
+      if(!current())return null;
+      if(!s.consent)voice.stop();
+      state.sessionPatientId=String(s.patient_id);
+      $('transcript').textContent=s.segments.map(v=>v.origin+': '+v.content).join('\n');
+      $('consent').checked=!!s.consent;
+      const latest=s.notes.at(-1);
+      // Do not silently rebase unsaved edits onto a different tab's version.
+      if(!state.dirty&&!state.structuredDirty)state.version=latest?.version||0;
+      if(!state.dirty&&!state.structuredDirty){
+        $('note').value=latest?.content||'';
+        if(latest)$('format').value=latest.format;
+        documentFields();
+        const fields=latest?.source_snapshot?JSON.parse(latest.source_snapshot).clinician_fields||{}:{};
+        for(const [key,field] of Object.entries(fields)){const input=$('document-field-'+key);if(input)input.value=field.text;}
+      }
+      $('note-status').textContent=latest?'Version '+latest.version+' · '+latest.status:'';
+      $('versions').replaceChildren();
+      for(const v of s.notes){const b=node('button','View version '+v.version+' · '+v.status);b.onclick=()=>{status('Historical note: '+v.content);};$('versions').append(b);}
+      const audit=await api('/intelligence/sessions/'+session+'/audit');
+      if(!current())return null;
+      $('audit').replaceChildren(...audit.map(e=>node('p',e.created_at+' · '+e.event)));
+      if(latest&&!state.dirty&&!state.structuredDirty)state.noteReview={session,epoch,version:latest.version,status:latest.status,published:latest.published_note_id};
+      return s;
+    }finally{if(state.noteLoading?.read===read){state.noteLoading=null;syncNoteControls();}}
+  }
+  async function updateNote(edited=false){
+    if(!state.session)throw new Error('Start a documentation session.');
+    if(state.dirty&&!edited)throw new Error('Preserve your edits: save or merge them explicitly.');
+    const session=state.session,epoch=state.epoch,revision=state.noteRevision;
+    const body={expected_version:state.version,format:$('format').value,fields:edited?{}:capturedFields()};
+    if(edited)body.content=$('note').value;
+    state.noteReview=null;
+    const note=await api('/intelligence/sessions/'+session+'/notes',body);
+    if(session!==state.session||epoch!==state.epoch)return;
+    state.version=note.version;
+    // Edits typed during a save belong to a new unsaved revision.
+    if(revision===state.noteRevision){state.dirty=false;state.structuredDirty=false;}
+    await loadSession();
+  }
+  function appendSegment(content,origin,onStored=()=>{}){
+    const session=state.session,epoch=state.epoch;
+    return queueNoteWork(async()=>{
+      if(!session||!$('consent').checked||session!==state.session||epoch!==state.epoch)throw new Error('Recording consent/session is not active.');
+      // A failed transport cannot establish whether the segment was stored.
+      // Require a successful refresh before offering approval again.
+      state.noteReview=null;
+      await api('/intelligence/sessions/'+session+'/segments',{content,origin});
+      if(session!==state.session||epoch!==state.epoch)return;
+      onStored();
+      await loadSession();
+      if(session!==state.session||epoch!==state.epoch)return;
+      if(!state.dirty&&!state.structuredDirty)await updateNote();
+    },true);
+  }
+  async function approveReviewedNote(options={}){
+    const review=state.noteReview;
+    if(!review||review.session!==state.session||review.epoch!==state.epoch||review.version!==state.version||review.status!=='draft'||state.dirty||state.structuredDirty)
+      throw new Error('Review the current saved draft and save all edits before approval.');
+    if(!confirm(options.message||'Approve this saved synthetic draft and publish it to the patient record? Review every missing field and factual statement first. This is a test workflow, not a legally verified signature.'))return;
+    voice.stop();state.noteReview=null;
+    await api('/intelligence/sessions/'+review.session+'/approve',{...options.body,expected_version:review.version});
+    if(review.session===state.session&&review.epoch===state.epoch)await loadSession();
+  }
   const voice=new window.RaphaelVoice({onStatus:message=>{$('voice-status').textContent=message;},onText:text=>{if(state.session){appendSegment(text,'browser_speech').catch(error=>{voice.stop();$('voice-status').textContent='Speech documentation halted; verify session authorization and consent before re-enabling microphone.';status(error.message||'Unable to save authorized transcript.');});}if($('mode').value==='standard')$('prompt').value=text;},onCommand:command=>action(()=>send(command))});
   async function boot(){
     const user=await api('/session');if(user.role!=='clinician')throw new Error('The intelligence workspace requires a clinician account.');$('identity').textContent=user.username+' · '+user.tenant;documentationFormats=(await api('/intelligence/documentation/formats')).formats;documentFields();const config=await api('/intelligence/config');$('public-evidence-notice').textContent=config.evidence_notice||'';$('public-evidence-notice').hidden=!config.evidence_notice;$('model').textContent='Model: '+config.model+' · '+(config.provider_configured?'Configured, live validation not established':'Provider credentials missing');
     const patients=await api('/patients');for(const p of patients){const o=node('option',p.name);o.value=p.id;$('patient').append(o);}const selected=new URLSearchParams(location.search).get('patient');if(patients.some(p=>String(p.id)===selected))$('patient').value=selected;
     $('intelligence').hidden=false;await loadThreads();await encounters();const linked=new URLSearchParams(location.search).get('thread');if(linked&&/^\d+$/.test(linked))await selectThread(Number(linked));$('voice-status').textContent=voice.supported()?'Microphone off. Recognition available; explicit permission required.':'Speech recognition unavailable. Manual synthetic transcript entry supported.';
   }
-  $('format').onchange=()=>{state.structuredDirty=false;documentFields();};
+  $('format').onchange=()=>{state.structuredDirty=true;state.noteRevision=(state.noteRevision||0)+1;documentFields();syncNoteControls();};
   $('assessment').onclick=()=>action(async()=>{if(state.attachmentSelected.size||state.thread?.requires_attachment_authorization)throw new Error('Attachment-derived context requires the reviewed streaming workflow. Start a clean thread for structured assessment.');if(!state.thread||state.busy)throw new Error('Select a conversation and finish generation first.');const epoch=state.epoch;const output=await api('/intelligence/threads/'+state.thread.id+'/assessment',{content:$('prompt').value});if(epoch!==state.epoch)return;renderStructuredAssessment(output);status('Structured assessment saved. No note was approved and no message was sent.');});
-  $('new-draft').onclick=()=>action(async()=>{if(state.busy)throw new Error('Stop generation before starting a new conversation.');await releaseEncounterSessionBeforeNavigation();state.epoch++;state.thread=null;state.attachmentSelected.clear();state.attachmentItems=[];state.attachmentPreview=null;$('attachment-preview').replaceChildren();$('attachment-list').replaceChildren();$('attachments-section').hidden=true;$('attachment-ai-consent').checked=false;$('intake-return').hidden=true;state.session=null;state.version=0;state.dirty=false;$('patient').disabled=false;$('messages').replaceChildren();$('evidence').replaceChildren();$('structured-assessment').replaceChildren();$('note').value='';$('transcript').textContent='';$('audit').replaceChildren();$('versions').replaceChildren();$('consent').checked=false;$('session-id').value='';$('note-status').textContent='';$('thread-title').textContent='New conversation';state.structuredDirty=false;documentFields();$('export').disabled=true;$('retry').disabled=true;await encounters();});
+  $('new-draft').onclick=()=>action(async()=>{if(state.busy)throw new Error('Stop generation before starting a new conversation.');await releaseEncounterSessionBeforeNavigation();state.epoch++;state.thread=null;state.attachmentSelected.clear();state.attachmentItems=[];state.attachmentPreview=null;$('attachment-preview').replaceChildren();$('attachment-list').replaceChildren();$('attachments-section').hidden=true;$('attachment-ai-consent').checked=false;$('intake-return').hidden=true;state.session=null;state.noteReview=null;state.version=0;state.dirty=false;$('patient').disabled=false;$('messages').replaceChildren();$('evidence').replaceChildren();$('structured-assessment').replaceChildren();$('note').value='';$('transcript').textContent='';$('audit').replaceChildren();$('versions').replaceChildren();$('consent').checked=false;$('session-id').value='';$('note-status').textContent='';$('thread-title').textContent='New conversation';state.structuredDirty=false;documentFields();syncNoteControls();$('export').disabled=true;$('retry').disabled=true;await encounters();});
   $('coverage-refresh').onclick=()=>action(async()=>{const r=await api('/intelligence/coverage');const holder=$('coverage-map');holder.replaceChildren(node('p',r.supported_use));if(!r.index_checked)return;holder.append(node('p',`${r.active_documents} active documents · ${r.active_vectors} vectors. ${r.freshness}`));for(const source of r.sources){const item=node('p',`${source.domain.replaceAll('_',' ')} · ${source.population} · ${source.indexed_documents} documents. ${source.scope_note}`),a=node('a','Open original source');a.href=source.url;a.target='_blank';a.rel='noopener noreferrer';holder.append(item,a);}holder.append(node('p','Not validated: '+r.not_validated.join('; ')));});
   $('workflow-refresh').onclick=()=>action(async()=>{const r=await api('/intelligence/workflow-checks');$('workflow-checks').textContent=`${r.accessible_generations} accessible generations: ${r.outcomes.complete} complete, ${r.outcomes.blocked} blocked, ${r.outcomes.failed} failed. Support screens: ${r.claim_screens.passed} passed, ${r.claim_screens.blocked} blocked, ${r.claim_screens.missing} missing. Checker-only usage: ${r.checker_tokens} tokens from ${r.checker_usage_reports} reports. ${r.scope}`;const metrics=await api('/intelligence/performance');const timing=metrics.timings.total_ms;$('workflow-checks').textContent+=` Observed total latency: ${timing.samples} samples, p50 ${timing.p50??'unknown'} ms, p95 ${timing.p95??'unknown'} ms, p99 ${timing.p99??'unknown'} ms. Generation tokens: ${metrics.generation_tokens??'unknown'} from ${metrics.generation_usage_reports} actual usage reports. Cost unknown. ${metrics.scope}`;});
   $('attachment-upload').onsubmit=e=>{e.preventDefault();action(async()=>{
@@ -249,8 +333,8 @@
   $('prompt-form').onsubmit=e=>{e.preventDefault();action(()=>send($('prompt').value));};window.RaphaelComposer?.install($('prompt-form'),$('prompt'));$('cancel').onclick=()=>action(cancel);$('retry').onclick=()=>action(()=>send(state.lastPrompt));
   $('export').onclick=()=>action(async()=>{const thread=await api('/intelligence/threads/'+state.thread.id);const url=URL.createObjectURL(new Blob([JSON.stringify(thread,null,2)],{type:'application/json'}));const a=node('a','');a.href=url;a.download='raphael-synthetic-conversation.json';a.click();URL.revokeObjectURL(url);});
   $('new-encounter').onclick=()=>action(async()=>{if(!$('patient').value)throw new Error('Select a synthetic patient.');const e=await api('/patients/'+$('patient').value+'/encounters',{title:'Synthetic clinical encounter',summary:''});await encounters();$('encounter').value=e.id;});
-  $('start-session').onclick=()=>action(async()=>{if(!$('consent').checked)throw new Error('Confirm recording consent first.');if(!$('patient').value||!$('encounter').value)throw new Error('Select a patient and open encounter.');await releaseEncounterSessionBeforeNavigation();const epoch=state.epoch;const patient=$('patient').value;const s=await api('/intelligence/patients/'+patient+'/sessions',{encounter_id:Number($('encounter').value),consent:true});if(epoch!==state.epoch||patient!==$('patient').value)return;state.session=s.id;state.sessionPatientId=String(patient);state.dirty=false;$('session-id').value=s.id;await loadSession();});
-  $('resume').onclick=()=>action(async()=>{voice.stop();const epoch=state.epoch;const s=await api('/intelligence/sessions/'+Number($('session-id').value));if(epoch!==state.epoch)return;if(String(s.patient_id)!==$('patient').value)throw new Error('Select the matching patient before resuming.');if(state.session&&state.session!==s.id)await releaseEncounterSessionBeforeNavigation();if(epoch!==state.epoch)return;state.session=s.id;state.sessionPatientId=String(s.patient_id);state.dirty=false;await loadSession();});
+  $('start-session').onclick=()=>action(async()=>{if(!$('consent').checked)throw new Error('Confirm recording consent first.');if(!$('patient').value||!$('encounter').value)throw new Error('Select a patient and open encounter.');await releaseEncounterSessionBeforeNavigation();const epoch=state.epoch;const patient=$('patient').value;const s=await api('/intelligence/patients/'+patient+'/sessions',{encounter_id:Number($('encounter').value),consent:true});if(epoch!==state.epoch||patient!==$('patient').value)return;state.session=s.id;state.sessionPatientId=String(patient);state.dirty=false;state.structuredDirty=false;state.version=0;$('session-id').value=s.id;await loadSession();});
+  $('resume').onclick=()=>action(async()=>{voice.stop();const epoch=state.epoch;const s=await api('/intelligence/sessions/'+Number($('session-id').value));if(epoch!==state.epoch)return;if(String(s.patient_id)!==$('patient').value)throw new Error('Select the matching patient before resuming.');if(state.session&&state.session!==s.id)await releaseEncounterSessionBeforeNavigation();if(epoch!==state.epoch)return;state.session=s.id;state.sessionPatientId=String(s.patient_id);state.dirty=false;state.structuredDirty=false;state.version=0;await loadSession();});
   $('listen').onclick=()=>action(async()=>{
     if(!state.session||!$('consent').checked)throw new Error('Start an authorized documentation session first.');
     const sessionId=state.session,epoch=state.epoch;
@@ -276,8 +360,14 @@
   $('pause').onclick=()=>{voice.stop();$('voice-status').textContent='Microphone paused.';};
   $('stop-session').onclick=()=>action(async()=>{voice.stop();$('consent').checked=false;if(state.session)await api('/intelligence/sessions/'+state.session+'/consent',{consent:false});$('voice-status').textContent='Microphone off; recording consent revoked.';});
   $('consent').onchange=()=>{if(!$('consent').checked)$('stop-session').click();};
-  $('append').onclick=()=>action(async()=>{await appendSegment($('manual').value,'manual_synthetic');$('manual').value='';});$('note').oninput=()=>{state.dirty=true;};$('generate-note').onclick=()=>action(()=>updateNote());$('save-note').onclick=()=>action(()=>updateNote(true));
-  $('approve').onclick=()=>action(async()=>{if(state.dirty)throw new Error('Save your edits before approval.');if(!confirm('Approve this saved synthetic draft and publish it to the patient record? Review every missing field and factual statement first. This is a test workflow, not a legally verified signature.'))return;await api('/intelligence/sessions/'+state.session+'/approve',{expected_version:state.version});await loadSession();});
+  $('append').onclick=()=>action(async()=>{
+    const input=$('manual'),content=input.value;
+    await appendSegment(content,'manual_synthetic',()=>{if(input.value===content)input.value='';});
+  });
+  $('note').oninput=()=>{state.dirty=true;state.noteRevision=(state.noteRevision||0)+1;syncNoteControls();};
+  $('generate-note').onclick=()=>action(()=>queueNoteWork(()=>updateNote()));
+  $('save-note').onclick=()=>action(()=>queueNoteWork(()=>updateNote(true)));
+  $('approve').onclick=()=>action(()=>queueNoteWork(()=>approveReviewedNote()));
   document.addEventListener('visibilitychange',()=>{
     // A hidden clinical tab must not keep a browser-vendor microphone session
     // active. Returning to the tab requires an explicit start and a fresh
@@ -288,5 +378,6 @@
     }
   });
   window.addEventListener('pagehide',()=>{voice.stop();state.controller?.abort();});
+  syncNoteControls();
   action(boot);
 })();

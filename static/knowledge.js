@@ -106,6 +106,69 @@
     }
     await coverage(); await loadTerms();
   }
+  const concernDispositions = {
+    hold_supported:'Maintain hold based on reviewed metadata',
+    insufficient_information_keep_hold:'Insufficient information — maintain hold',
+    further_authorized_review_needed:'Further authorized review needed — maintain hold',
+  };
+  function renderConcernHold(holder,source,expected,session) {
+    const hold=source.safety_hold;
+    if(!hold?.hold_active)return;
+    const block=element('section');
+    block.append(element('h4','PubMed safety hold'),
+      element('p','Ordinary approval is blocked for this canonical source across its versions. Review records cannot clear the hold or restore retrieval. No external notification is sent.','warning'));
+    for(const concern of hold.concerns){
+      const section=element('section');
+      section.append(element('h4','Recorded concern — source version '+concern.source_version),
+        element('p','Observation '+concern.observation_id+' · '+concern.observed_at+' · recorded by '+concern.recorded_by_username),
+        element('p','Version SHA-256: '+concern.version_sha256+' · observation SHA-256: '+concern.snapshot_sha256,'meta'),
+        element('pre',JSON.stringify(concern.record,null,2)));
+      for(const review of concern.reviews){
+        section.appendChild(element('p',concernDispositions[review.disposition]+' · '+review.reviewed_by_username+' · '+review.reviewed_at+' · hold remains active.'));
+      }
+      if(!concern.reviews.length)section.appendChild(element('p','No separate-account review recorded.'));
+      if(concern.source_id!==source.id){
+        const open=element('button','Open the exact quarantined version');open.type='button';
+        open.addEventListener('click',()=>action(async()=>{if(sourceGeneration===expected&&generation===session)await showSource(concern.source_id);}));
+        section.appendChild(open);
+      }else if(concern.can_review===true && hold.clearance_available===false){
+        const select=element('select');
+        const placeholder=element('option','Select a follow-up disposition');placeholder.value='';
+        select.appendChild(placeholder);
+        for(const [value,label] of Object.entries(concernDispositions)){
+          const option=element('option',label);option.value=value;select.appendChild(option);
+        }
+        const dispositionLabel=element('label','Follow-up disposition');dispositionLabel.appendChild(select);
+        const confirmLabel=element('label',undefined,'checkbox'),confirm=element('input');confirm.type='checkbox';
+        confirmLabel.append(confirm,element('span',' I reviewed this exact version and observation. I understand that my record cannot clear the hold, verify clinical validity or send a referral.'));
+        const submit=element('button','Record independent-account review');submit.type='button';submit.disabled=true;
+        let busy=false,saved=false;
+        const valid=()=>Object.hasOwn(concernDispositions,select.value)&&confirm.checked===true;
+        const update=()=>{submit.disabled=busy||saved||!valid();};
+        select.addEventListener('change',update);confirm.addEventListener('change',update);
+        submit.addEventListener('click',()=>action(async()=>{
+          if(sourceGeneration!==expected||generation!==session||busy||saved||!valid())return;
+          busy=true;update();
+          try{
+            const result=await api(`/knowledge/sources/${source.id}/concerns/${concern.observation_id}/reviews`,{
+              version_sha256:concern.version_sha256,snapshot_sha256:concern.snapshot_sha256,
+              disposition:select.value,confirm_review_without_clearance:true
+            });
+            if(sourceGeneration!==expected||generation!==session)return;
+            if(result.hold_active!==true||result.clearance_available!==false)throw new Error('Unexpected concern review response; reload source detail.');
+            saved=true;
+            await showSource(source.id);
+            if(generation===session)status('Review recorded locally. The safety hold remains active; no clearance or referral was issued.');
+          } finally{busy=false;update();}
+        }));
+        section.append(dispositionLabel,confirmLabel,submit);
+      }else{
+        section.appendChild(element('p',concern.reviewed_by_current_account?'Your immutable review is already recorded.':'A separate eligible clinician account is required; the hold remains active.'));
+      }
+      block.appendChild(section);
+    }
+    holder.appendChild(block);
+  }
   async function showSource(id) {
     const expected = ++sourceGeneration;
     const session = generation;
@@ -144,25 +207,28 @@
         if(source.discovery_provenance.provider==='pubmed')exactSourceControl(holder,source,expected,session,true);
       }
     }
+    renderConcernHold(holder,source,expected,session);
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
-    const label = element('label', undefined, 'checkbox');
-    const checked = document.createElement('input'); checked.type = 'checkbox';
-    label.appendChild(checked);
-    label.appendChild(element('span', 'I reviewed this supplied excerpt, its permission declaration and any attached discovery snapshot against the original source. Approval is a clinician attestation, not independent verification.'));
-    holder.appendChild(label);
-    const approve = element('button', 'Approve this version for local retrieval'); approve.type = 'button';
-    approve.disabled = true;
-    checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
-    approve.addEventListener('click', () => action(async () => {
-      if (sourceGeneration !== expected || generation !== session || !checked.checked) return;
-      await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
-        {version_sha256:source.version_sha256, provenance_reviewed:true} : {});
-      if (generation !== session || sourceGeneration !== expected) return;
-      await loadSources(); await showSource(id);
-      status('Version explicitly reviewed for local retrieval. No legal or clinical certification is implied.');
-    }));
-    holder.appendChild(approve);
+    if (!source.safety_hold?.hold_active) {
+      const label = element('label', undefined, 'checkbox');
+      const checked = document.createElement('input'); checked.type = 'checkbox';
+      label.appendChild(checked);
+      label.appendChild(element('span', 'I reviewed this supplied excerpt, its permission declaration and any attached discovery snapshot against the original source. Approval is a clinician attestation, not independent verification.'));
+      holder.appendChild(label);
+      const approve = element('button', 'Approve this version for local retrieval'); approve.type = 'button';
+      approve.disabled = true;
+      checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
+      approve.addEventListener('click', () => action(async () => {
+        if (sourceGeneration !== expected || generation !== session || !checked.checked) return;
+        await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
+          {version_sha256:source.version_sha256, provenance_reviewed:true} : {});
+        if (generation !== session || sourceGeneration !== expected) return;
+        await loadSources(); await showSource(id);
+        status('Version explicitly reviewed for local retrieval. No legal or clinical certification is implied.');
+      }));
+      holder.appendChild(approve);
+    }
     if (source.status === 'approved') {
       const revoke = element('button', 'Revoke this version from retrieval'); revoke.type = 'button';
       revoke.addEventListener('click', () => action(async () => {

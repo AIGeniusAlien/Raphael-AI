@@ -1,0 +1,28 @@
+# Founder-scope acceptance checkpoint — 2026-12-31
+
+The full product is one shared, chat-first healthcare intelligence and workflow platform, not a generic chatbot or unrelated applications. Raphael prepares, organizes, analyzes, checks, drafts, and coordinates. Qualified humans retain consequential clinical responsibility. Existing logo and design identity remain required.
+
+## Sources and executable audit
+
+The two supplied project PDFs (Building Raphael's Medical System, 293 pages; Raphael AI Copilot Overview, six pages) and retrieved historical project context establish multimodal clinical copilot, evidence rigor, comprehensive care journey, voice, role-specific experiences, and long-term scientific/clinical ambitions. The repository preserves additional founder-directed specifications. This checkpoint does not certify that unavailable prior conversation messages were reviewed individually.
+
+Run `python -m scripts.founder_scope_audit` to extract the named roles, specialty taxonomy, required per-specialty and procedure fields, administrative and documentation workflow targets, and ten required integrated demonstrations directly from preserved directives. It checks the current API account-role contract and cross-references related canonical requirements. Run with `--require-complete` to fail closed instead of treating an inventory as acceptance. The audit is intentionally conservative: it cannot adjudicate independent per-role clinical competence, and the full-scope gate remains blocked.
+
+The 1,169 existing canonical requirements and their states are unchanged. The source-level scope audit supplements—not replaces—the canonical matrix. Its source labels are preserved rather than silently mapped into generic clinician permissions. This explicitly tracks roles and workflow targets that are not enumerated individually in the ledger.
+
+## Original role scope
+
+ULTIMATE_MASTER_PLATFORM section 0 and FULL_PLATFORM_ENGINEERING section 4 together name 27 distinct professional or other experiences. The actual user-provisioning API supports only patient, clinician and org_admin. All three are bounded synthetic development entries; none is accepted as a complete role workflow. Surgeons, radiologists, emergency professionals, nurses, nurse practitioners, physician assistants, pharmacists, physical/occupational therapists, respiratory therapists, laboratory professionals, medical technicians, care coordinators, medical assistants, clinical documentation specialists, medical coders, billing specialists, insurance authorization teams, healthcare support staff, authorized caregivers, specialists, clinical administrators, hospital departments, researchers and approved external partners remain explicit workflow/permission targets. Related general clinician facilities do not prove role-specific acceptance.
+
+## Completion gates, not promises
+
+- **Medical brain:** licensed and approved source ingestion, metadata/version/review, accurate citations, evidence quality/conflicts, uncertainty/abstention, longitudinal and multimodal reasoning. Registry names do not establish all 52 documented disciplines or their subspecialties.
+- **Procedures:** verified procedure-specific records, full care-pathway state machines, preparation, informed consent, monitoring, complications, rehabilitation, and recovery. Existing reviewed checklists are bounded coordination, not comprehensive procedural intelligence.
+- **Natural interaction:** persistent conversations, consented voice/activation, live speaker-attributed listening, dynamic differentials, source-grounded clinician alerts and note preparation. Independent clinical accuracy and time-critical safety must be evaluated.
+- **Patient experience:** own records, secure sharing, consent and revocation, proxy/guardian logic, documents, medications and allergies, care plans, communication, emergency information, preventive and international workflows.
+- **Physician and professional experience:** chart, imaging, labs, medications, documentation, tasks, handoffs, referrals, orders preparation and professional review, with server-enforced least privilege.
+- **Operations:** intake, registration, scheduling, worklists, staffing/task assignment, laboratory/pharmacy integration, insurance eligibility, billing/claim/denial/appeal preparation, records and follow-up. No claim of external delivery or financial action without confirmation and authorization.
+- **Integration and quality:** FHIR/SMART, EHR, PACS/DICOMweb, authorized partner integrations, audit, encryption, isolation, recovery, evaluation, feedback, reviewed medical updates, accessible native and web experiences.
+- **Release:** private synthetic investor demo first; clinical pilot and public distribution are distinct gates. No real patient data, public launch or autonomous clinical actions authorized.
+
+Source-derived list coverage tests passed locally (three tests). No new clinical behavior, role authorization, medical knowledge, specialty validation, or production release is claimed. Workflow acceptance requires integrated current-source evidence and independently assessed clinical/security/regulatory readiness. 

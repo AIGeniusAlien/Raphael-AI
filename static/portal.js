@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const state = { user: null, patients: [], patient: null, conversations: [], conversation: null, version: 0, threadVersion: 0, sessionEpoch: 0, patientsRequest: 0, authBusy: false, logoutUnconfirmed: false };
+  const state = { user: null, patients: [], patient: null, conversations: [], conversation: null, version: 0, threadVersion: 0, sessionEpoch: 0, patientsRequest: 0, authBusy: false, logoutUnconfirmed: false, sessionInitializing: true };
   const byId = id => document.getElementById(id);
   const clinician = () => state.user?.role === 'clinician';
   const snapshot = () => ({ epoch: state.sessionEpoch, version: state.version,
@@ -153,6 +153,7 @@
   }
 
   async function login() {
+    if (state.sessionInitializing) throw new Error('Wait for the session check to finish.');
     if (state.logoutUnconfirmed) throw new Error('Complete server sign-out before changing accounts.');
     if (state.authBusy) throw new Error('Wait for the current sign-in or sign-out request to finish.');
     const credentials = { tenant: byId('tenant').value.trim(), username: byId('username').value.trim(), password: byId('password').value, otp: byId('otp')?.value || '' };
@@ -355,6 +356,8 @@
   }
 
   async function boot() {
+    byId('login-panel').hidden = true;
+    status('Checking your session…');
     bindForm('login-form', login);
     bindForm('patient-form', async () => {
       if (!clinician()) return;
@@ -400,13 +403,20 @@
     byId('logout').addEventListener('click', () => action(logout));
     let pendingSignOut = false;
     try { pendingSignOut = window.sessionStorage.getItem('raphael-signout-pending') === '1'; } catch (_) {}
-    if (pendingSignOut) { await logout(); return; }
-    const epoch = state.sessionEpoch;
-    try { await enter(await api('/session'), epoch); }
-    catch (error) {
-      if (state.sessionEpoch !== epoch && error.epoch !== state.sessionEpoch) return;
-      if (state.sessionEpoch === epoch) clearSession();
-      if (error.message !== 'Authentication required.') status(error.message, true);
+    try {
+      if (pendingSignOut) { await logout(); return; }
+      const epoch = state.sessionEpoch;
+      try {
+        const user = await api('/session');
+        state.sessionInitializing = false; // Session lookup complete; chart loading may continue.
+        if (await enter(user, epoch)) status('');
+      } catch (error) {
+        if (state.sessionEpoch !== epoch && error.epoch !== state.sessionEpoch) return;
+        if (state.sessionEpoch === epoch) clearSession();
+        status(error.status === 401 ? '' : error.message, error.status !== 401);
+      }
+    } finally {
+      state.sessionInitializing = false;
     }
   }
 

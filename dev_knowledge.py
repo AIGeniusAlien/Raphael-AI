@@ -419,27 +419,36 @@ def install_knowledge(app, ctx):
         finally:
             discovery_lock.release()
 
-    def exact_pubmed_identity(c, source_id, version_sha256, user):
+    def exact_source_identity(c, source_id, version_sha256, user, allowed):
         current = _source(c, source_id, user["tenant"])
         if current["status"] != "approved" or current["version_sha256"] != version_sha256:
             raise HTTPException(409, "Select the exact approved source version.")
         provenance = _provenance(current)
-        if not provenance or provenance.get("provider") != "pubmed":
-            raise HTTPException(409, "Exact PubMed checks require an approved PubMed-linked version.")
+        if not provenance or provenance.get("provider") not in allowed:
+            raise HTTPException(409, "Exact checks require an approved source linked to the selected registry.")
         _monitor_state(current, provenance)
         try:
             identity, _, _ = validated_metadata(provenance)
             if identity[2] != current["url"]:
                 raise ValueError("Source identity mismatch.")
-            return identity[1], provenance["topic"], identity[2]
+            return identity[0], identity[1], provenance["topic"], identity[2]
         except (ValueError, TypeError, KeyError):
-            raise HTTPException(409, "Stored PubMed identity requires integrity review.") from None
+            raise HTTPException(409, "Stored source identity requires integrity review.") from None
 
     @router.post("/sources/{source_id}/pubmed-check")
     async def pubmed_check(source_id: int, body: SourceVersionCheckIn, request: Request, user=Depends(ctx.clinician)):
+        return await exact_source_check(source_id, body, request, user, {"pubmed"})
+
+    @router.post("/sources/{source_id}/registry-check")
+    async def registry_check(source_id: int, body: SourceVersionCheckIn, request: Request, user=Depends(ctx.clinician)):
+        return await exact_source_check(source_id, body, request, user, {"clinvar", "clinicaltrials"})
+
+    async def exact_source_check(source_id, body, request, user, allowed):
         nonlocal next_discovery
         from dev_account import session_active
         from pubmed.discovery import recheck_pubmed
+        from pubmed.research_registries import recheck_clinvar, recheck_trials
+        lookups = {"pubmed": recheck_pubmed, "clinvar": recheck_clinvar, "clinicaltrials": recheck_trials}
         if not discovery_enabled():
             raise HTTPException(503, "Public metadata discovery is disabled in this development environment.")
         if not discovery_lock.acquire(blocking=False):
@@ -448,21 +457,21 @@ def install_knowledge(app, ctx):
             if time.monotonic() < next_discovery:
                 raise HTTPException(429, "Public discovery cooldown; try again later.")
             # Source selection is internal and bound to the current tenant.
-            # Only the public PMID derived from its reviewed provenance leaves
+            # Only the public identifier derived from its reviewed provenance leaves
             # this workspace. No excerpt, chart or caller-provided query is sent.
             with engine.begin() as c:
                 if not session_active(c, request, user):
                     raise HTTPException(401, "Session revoked.")
-                identifier, topic, url = exact_pubmed_identity(c, source_id, body.version_sha256, user)
+                provider, identifier, topic, url = exact_source_identity(c, source_id, body.version_sha256, user, allowed)
             try:
                 async with asyncio.timeout(35):
-                    result = await recheck_pubmed(identifier, topic)
+                    result = await lookups[provider](identifier, topic)
                 records = result.get("records")
                 if (not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict)
                         or records[0].get("id") != identifier or records[0].get("url") != url):
                     raise ValueError("Exact result identity mismatch.")
             except Exception:
-                raise HTTPException(503, "Exact PubMed metadata unavailable; no source state changed.") from None
+                raise HTTPException(503, "Exact source metadata unavailable; no source state changed.") from None
             finally:
                 next_discovery = time.monotonic() + 2
             with engine.begin() as c:
@@ -470,11 +479,11 @@ def install_knowledge(app, ctx):
                     raise HTTPException(401, "Session revoked.")
                 if not discovery_enabled():
                     raise HTTPException(503, "Public metadata discovery was disabled.")
-                if exact_pubmed_identity(c, source_id, body.version_sha256, user) != (identifier, topic, url):
+                if exact_source_identity(c, source_id, body.version_sha256, user, allowed) != (provider, identifier, topic, url):
                     raise HTTPException(409, "Source identity changed; repeat the check.")
-                ctx.audit(c, user, "pubmed_exact_metadata_check", "evidence_source", source_id)
+                ctx.audit(c, user, provider + "_exact_metadata_check", "evidence_source", source_id)
             try:
-                return receipts.issue(result, "pubmed", topic, receipt_scope(request, user), 1,
+                return receipts.issue(result, provider, topic, receipt_scope(request, user), 1,
                                       observation_binding=(source_id, body.version_sha256))
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise HTTPException(503, "Exact metadata provenance unavailable; no source state changed.") from None

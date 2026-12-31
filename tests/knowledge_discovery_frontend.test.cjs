@@ -213,3 +213,63 @@ test('exact PubMed check is version scoped, observation-only and requires separa
     assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
   }
 });
+
+for(const spec of [
+  {provider:'clinvar',topic:'hbb',id:'123',url:'https://www.ncbi.nlm.nih.gov/clinvar/variation/123/',
+    button:'Check this stored ClinVar variation',metadata:{accession_reported:'VCV000000123.2',review_status:'not_assessed'},
+    label:'Accession reported: VCV000000123.2'},
+  {provider:'clinicaltrials',topic:'gene_therapy',id:'NCT00000001',url:'https://clinicaltrials.gov/study/NCT00000001',
+    button:'Check this stored NCT identifier',metadata:{overall_status_reported:'UNKNOWN',last_update_post_date_reported:null,has_results_reported:null},
+    label:'Results reported: Unknown'}
+]){
+  test('exact '+spec.provider+' control uses only local version, refuses intake and requires separate comparison',async()=>{
+    const linked={id:23,version:1,version_sha256:'d'.repeat(64),status:'approved',title:'Synthetic source',
+      url:spec.url,org:'Synthetic',source_type:'fixture',tier:'D',content:'Violet fixture',content_sha256:'e'.repeat(64),
+      license_declaration:'Synthetic permission',verification_notice:'No independent verification.',
+      discovery_provenance:{provider:spec.provider,topic:spec.topic,retrieved_at:'2026-01-01T00:00:00Z',snapshot_sha256:'f'.repeat(64),
+        query:'fixed topic',record:{id:spec.id,metadata_sha256:'b'.repeat(64)}}};
+    const exact={provider:spec.provider,specialty:spec.topic,observation_only:true,indexed:false,clinical_evidence:false,
+      notice:'Synthetic metadata only.',retrieved_at:'2026-12-31T00:00:00Z',
+      records:[{id:spec.id,url:spec.url,title:'Synthetic registry metadata',status:'unreviewed_registry_candidate',
+        ...spec.metadata,metadata_sha256:'c'.repeat(64),discovery_receipt:'a'.repeat(43)}]};
+    const descendant=(node,predicate)=>predicate(node)?node:(node.children||[]).map(child=>descendant(child,predicate)).find(Boolean);
+    for(const enabled of [false,true]){
+      let malformed=false;
+      const c=controller(enabled,(path,options)=>{
+        if(path==='/api/dev/knowledge/sources/23')return {status:200,data:linked};
+        if(path==='/api/dev/knowledge/sources/23/observations'&&options.method!=='POST')return {status:200,data:{count:0,observations:[]}};
+        if(path==='/api/dev/knowledge/sources/23/registry-check'){
+          assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64)});
+          return {status:200,data:malformed?{...exact,provider:'pubmed'}:exact};
+        }
+        assert.equal(path,'/api/dev/knowledge/sources/23/observations');
+        assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
+        return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+      },[linked]);
+      await turn();
+      const read=descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review');
+      read.listeners.click();await turn();
+      const detail=c.elements.get('source-detail'), button=descendant(detail,el=>el.textContent===spec.button);
+      assert.ok(button);assert.equal(button.disabled,!enabled);
+      const posts=()=>c.calls.filter(call=>call.options.method==='POST').length;
+      button.listeners.click();await turn();
+      if(!enabled){assert.equal(posts(),0);continue;}
+      assert.equal(posts(),1);assert.ok(texts(detail).some(text=>text.includes(spec.label)));
+      assert.equal(descendant(detail,el=>el.textContent==='Bind metadata to authorized excerpt'),undefined);
+      let compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
+      assert.equal(compare.disabled,true);
+      // A mismatched provider result discards the previous comparison rather than offering a stale receipt.
+      malformed=true;button.listeners.click();await turn();
+      assert.equal(descendant(detail,el=>el.textContent==='Record metadata comparison'),undefined);
+      assert.match(c.elements.get('status').textContent,/Unexpected exact metadata response/);
+      malformed=false;button.listeners.click();await turn();
+      compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
+      const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
+      const confirmation=block.children.find(el=>el.tag==='label').children[0];
+      compare.listeners.click();await turn();assert.equal(posts(),3);
+      confirmation.checked=true;confirmation.listeners.change();
+      compare.listeners.click();await turn();assert.equal(posts(),4);
+      assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
+    }
+  });
+}

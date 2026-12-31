@@ -7,6 +7,7 @@ from datetime import date as calendar_date, datetime, timezone
 import httpx
 
 from pubmed.client import esearch_clinvar, esummary_clinvar
+from pubmed.provenance import candidate_url
 
 CLINVAR_TOPICS = {
     "brca1": ("BRCA1 registry research", "BRCA1[gene]"),
@@ -62,45 +63,59 @@ def select(catalog, topic, limit):
     return catalog[topic]
 
 
+def clinvar_record(identifier, item):
+    """Normalize the same bounded source-reported fields for discovery and observation."""
+    url = candidate_url("clinvar", identifier)
+    if not isinstance(item, dict) or item.get("uid") != identifier or item.get("error"):
+        raise ValueError("Missing or mismatched registry identity.")
+    title = text_field(item.get("title"), 2000, required=True)
+    accession = item.get("accession")
+    # A missing accession/version must remain unknown, not synthesized.
+    if accession is not None:
+        accession = text_field(accession, 40, required=True)
+        match = re.fullmatch(r"VCV([0-9]{9})(?:\.[1-9][0-9]*)?", accession)
+        if not match or int(match[1]) != int(identifier):
+            raise ValueError("Mismatched ClinVar accession.")
+    return fingerprint({
+        "id": identifier, "title": title, "accession_reported": accession,
+        "url": url, "review_status": "not_assessed", "status": "unreviewed_registry_candidate",
+    })
+
+
 async def discover_clinvar(topic, limit=10):
     label, query = select(CLINVAR_TOPICS, topic, limit)
     identifiers = await esearch_clinvar(query, retmax=limit)
     response = await esummary_clinvar(identifiers)
     result = response.get("result", {}) if identifiers else {}
-    if not isinstance(result, dict) or (identifiers and "result" not in response):
+    if response.get("error") or not isinstance(result, dict) or (identifiers and "result" not in response):
         raise ValueError("Malformed ClinVar summary.")
     records, excluded = [], []
     for identifier in identifiers:
-        item = result.get(identifier)
         try:
-            if not isinstance(item, dict) or item.get("uid") != identifier:
-                raise ValueError("Missing or mismatched registry identity.")
-            title = text_field(item.get("title"), 2000, required=True)
-            accession = item.get("accession")
-            # Do not fabricate a source version. Accept only a matching VCV
-            # accession if the upstream summary actually supplies one.
-            if accession is not None:
-                accession = text_field(accession, 40, required=True)
-                match = re.fullmatch(r"VCV([0-9]{9})(?:\.[1-9][0-9]*)?", accession)
-                if not match or int(match[1]) != int(identifier):
-                    raise ValueError("Mismatched ClinVar accession.")
+            records.append(clinvar_record(identifier, result.get(identifier)))
         except ValueError:
             excluded.append({"id": identifier, "reason": "incomplete_or_mismatched_summary"})
-            continue
-        records.append(fingerprint({
-            "id": identifier, "title": title, "accession_reported": accession,
-            "url": f"https://www.ncbi.nlm.nih.gov/clinvar/variation/{identifier}/",
-            "review_status": "not_assessed", "status": "unreviewed_registry_candidate",
-        }))
     return envelope("clinvar", topic, label, query, records, excluded, CLINVAR_NOTICE)
 
 
-async def _trial_json(query, limit, *, transport=None):
-    # No caller-supplied origin, headers, credentials, pagination or patient text.
+async def recheck_clinvar(identifier, topic):
+    candidate_url("clinvar", identifier)
+    label, _ = select(CLINVAR_TOPICS, topic, 1)
+    response = await esummary_clinvar([identifier])
+    result = response.get("result")
+    if (response.get("error") or not isinstance(result, dict)
+            or set(result) - {identifier, "uids"}
+            or ("uids" in result and result["uids"] != [identifier])):
+        raise ValueError("Exact ClinVar summary unavailable.")
+    record = clinvar_record(identifier, result.get(identifier))
+    return envelope("clinvar", topic, label, "ClinVar ESummary exact variation " + identifier,
+                    [record], [], CLINVAR_NOTICE + " Observation only; absence is not withdrawal or clearance.")
+
+
+async def _trial_response(endpoint, params, *, transport=None):
+    # Only internal fixed-origin endpoints; no caller-supplied URL or patient text.
     async with httpx.AsyncClient(timeout=15, follow_redirects=False, transport=transport) as client:
-        async with client.stream("GET", TRIALS_ENDPOINT, params={
-            "query.term": query, "pageSize": limit, "format": "json", "fields": TRIAL_FIELDS
-        }) as response:
+        async with client.stream("GET", endpoint, params=params) as response:
             response.raise_for_status()
             data = bytearray()
             async for part in response.aiter_bytes():
@@ -113,6 +128,45 @@ async def _trial_json(query, limit, *, transport=None):
     return payload
 
 
+async def _trial_json(query, limit, *, transport=None):
+    return await _trial_response(TRIALS_ENDPOINT, {
+        "query.term": query, "pageSize": limit, "format": "json", "fields": TRIAL_FIELDS
+    }, transport=transport)
+
+
+async def _trial_exact_json(identifier, *, transport=None):
+    candidate_url("clinicaltrials", identifier)
+    return await _trial_response(TRIALS_ENDPOINT + "/" + identifier, {
+        "fields": TRIAL_FIELDS
+    }, transport=transport)
+
+
+def trial_record(study, expected_identifier=None):
+    protocol = study["protocolSection"]
+    identification = protocol["identificationModule"]
+    status = protocol["statusModule"]
+    identifier = identification["nctId"]
+    url = candidate_url("clinicaltrials", identifier)
+    if expected_identifier is not None and identifier != expected_identifier:
+        raise ValueError("Mismatched NCT identifier.")
+    title = text_field(identification["briefTitle"], 2000, required=True)
+    overall = text_field(status["overallStatus"], 100, required=True)
+    date = text_field(status.get("lastUpdatePostDateStruct", {}).get("date", ""), 30)
+    if date:
+        if not re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?", date):
+            raise ValueError("Malformed registry date.")
+        parts = [int(part) for part in date.split("-")]
+        calendar_date(*([*parts, 1, 1][:3]))
+    has_results = study.get("hasResults")
+    if has_results is not None and type(has_results) is not bool:
+        raise ValueError("Malformed results flag.")
+    return fingerprint({
+        "id": identifier, "title": title, "overall_status_reported": overall,
+        "last_update_post_date_reported": date or None, "has_results_reported": has_results,
+        "url": url, "status": "unreviewed_registry_candidate",
+    })
+
+
 async def discover_trials(topic, limit=10):
     label, query = select(TRIAL_TOPICS, topic, limit)
     payload = await _trial_json(query, limit)
@@ -123,30 +177,26 @@ async def discover_trials(topic, limit=10):
     seen = set()
     for index, study in enumerate(studies):
         try:
-            protocol = study["protocolSection"]
-            identification = protocol["identificationModule"]
-            status = protocol["statusModule"]
-            identifier = identification["nctId"]
-            if not isinstance(identifier, str) or not re.fullmatch(r"NCT[0-9]{8}", identifier) or identifier in seen:
-                raise ValueError("Invalid or duplicate NCT identifier.")
+            identifier = study["protocolSection"]["identificationModule"]["nctId"]
+            candidate_url("clinicaltrials", identifier)
+            if identifier in seen:
+                raise ValueError("Duplicate NCT identifier.")
             seen.add(identifier)
-            title = text_field(identification["briefTitle"], 2000, required=True)
-            overall = text_field(status["overallStatus"], 100, required=True)
-            date = text_field(status.get("lastUpdatePostDateStruct", {}).get("date", ""), 30)
-            if date:
-                if not re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?", date):
-                    raise ValueError("Malformed registry date.")
-                parts = [int(part) for part in date.split("-")]
-                calendar_date(*([*parts, 1, 1][:3]))
-            has_results = study.get("hasResults")
-            if has_results is not None and type(has_results) is not bool:
-                raise ValueError("Malformed results flag.")
+            records.append(trial_record(study))
         except (KeyError, TypeError, AttributeError, ValueError):
             excluded.append({"position": index, "reason": "incomplete_duplicate_or_malformed_summary"})
-            continue
-        records.append(fingerprint({
-            "id": identifier, "title": title, "overall_status_reported": overall,
-            "last_update_post_date_reported": date or None, "has_results_reported": has_results,
-            "url": f"https://clinicaltrials.gov/study/{identifier}", "status": "unreviewed_registry_candidate",
-        }))
     return envelope("clinicaltrials", topic, label, query, records, excluded, TRIAL_NOTICE)
+
+
+async def recheck_trials(identifier, topic):
+    candidate_url("clinicaltrials", identifier)
+    label, _ = select(TRIAL_TOPICS, topic, 1)
+    study = await _trial_exact_json(identifier)
+    try:
+        if not isinstance(study, dict) or "studies" in study or "error" in study:
+            raise ValueError("Ambiguous single-study response.")
+        record = trial_record(study, expected_identifier=identifier)
+    except (KeyError, TypeError, AttributeError, ValueError):
+        raise ValueError("Exact ClinicalTrials.gov summary unavailable.") from None
+    return envelope("clinicaltrials", topic, label, "ClinicalTrials.gov exact NCT " + identifier,
+                    [record], [], TRIAL_NOTICE + " Observation only; an unavailable record does not establish withdrawal.")

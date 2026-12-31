@@ -1,3 +1,5 @@
+> Founder-scope audit, 2026-12-31: [source-derived role, specialty and workflow reconciliation](FOUNDER_SCOPE_RECONCILIATION.md). Executable inventory exposes broad missing role acceptance without promoting canonical states or claiming clinical coverage.
+
 > 2026-12-31 portal entry increment: [scope, test evidence and role gaps](PORTAL_ENTRY_ACCEPTANCE.md). Role-specific conversation entry is implemented in the synthetic web portal; no requirement state is promoted. Current-source CI and physical-device/clinical acceptance remain open.
 
 > Current Nov7 execution: [implementation,actual tests and release gates](PUBLIC_RELEASE_ENGINEERING_2026-11-07.md). Backend373Python/29frontend/11Chromium/5mobile-source and9checks pass;native29across2profiles awaitsMacCI at report authoring. New release controls,durablejobs,reviewedchecklists,maintenance audit and dependency remediation are bounded engineering,not full directive completion or public/clinical approval. Prior reports below retain historical source scope.

@@ -18,6 +18,7 @@ def validate(values):
     if not re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+){2,}',bundle) or bundle.startswith(('org.example.','com.example.','owner.')):issues.append('owner_registered_bundle_identifier_required')
     if not re.fullmatch(r'[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}',values.get('RAPHAEL_SUPPORT_EMAIL','')):issues.append('real_support_contact_required')
     if values.get('CODE_SIGNING_ALLOWED','YES')!='NO' and values.get('PLATFORM_NAME','iphoneos')=='iphoneos' and not re.fullmatch(r'[A-Z0-9]{10}',values.get('DEVELOPMENT_TEAM','')):issues.append('owner_development_team_required_for_device_signing')
+    if not re.fullmatch(r'[1-9][0-9]{0,8}',values.get('CURRENT_PROJECT_VERSION','1')):issues.append('positive_integer_build_number_required')
     return issues
 
 

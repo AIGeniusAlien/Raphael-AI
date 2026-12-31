@@ -36,6 +36,14 @@ class MobileSourceProjectTests(unittest.TestCase):
         for invalid in ('http://raphael.example.org','https://user:password@raphael.example.org','https://raphael.example.org?token=synthetic','https://raphael.example.org/private','https://raphael.example.org:8443'):
             with self.subTest(url=invalid):self.assertIn('authorized_https_origin_and_matching_bound_hostname_required',release.validate({**values,'RAPHAEL_SERVER_URL':invalid}))
 
+    def test_owner_build_number_reaches_the_bundle_and_is_validated(self):
+        base=(MOBILE/'ios/Configuration/Base.xcconfig').read_text()
+        self.assertLess(base.index('RAPHAEL_BUILD_NUMBER = 1'),base.index('#include? "Local.xcconfig"'),'Local owner value must override the default.')
+        self.assertIn('CURRENT_PROJECT_VERSION = $(RAPHAEL_BUILD_NUMBER)',base)
+        for value in ('','0','1.2','$(RAPHAEL_BUILD_NUMBER)','-3'):
+            with self.subTest(value=value):self.assertIn('positive_integer_build_number_required',release.validate({'CURRENT_PROJECT_VERSION':value}))
+        self.assertNotIn('positive_integer_build_number_required',release.validate({'CURRENT_PROJECT_VERSION':'42'}))
+
     def test_device_signing_gate_does_not_invent_an_owner_team(self):
         values={'RAPHAEL_SERVER_URL':'https://raphael.example.org','RAPHAEL_SERVER_HOST':'raphael.example.org','RAPHAEL_BUNDLE_IDENTIFIER':'org.raphael.synthetic','RAPHAEL_SUPPORT_EMAIL':'support@example.org','CODE_SIGNING_ALLOWED':'YES','PLATFORM_NAME':'iphoneos'}
         self.assertIn('owner_development_team_required_for_device_signing',release.validate(values))

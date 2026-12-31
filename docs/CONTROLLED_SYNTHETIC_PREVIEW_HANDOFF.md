@@ -17,6 +17,9 @@ HIPAA, FDA, medical device, or hospital production launch certification.
 
 ## Before a controlled technical demonstration
 
+For the scripted demo, hosted configuration and smoke test commands, see
+[INVESTOR_DEMO_RUNBOOK.md](INVESTOR_DEMO_RUNBOOK.md). They do not replace the gates below.
+
 1. Select a dedicated test host/environment, scoped private synthetic database,
    separate accounts, and documented operator. Confirm its isolation and no PHI
    with human review. No untrusted third-party access.

@@ -850,3 +850,9 @@ if DEV_PORTAL:
 # Install last so capability restrictions also cover direct routes and static files.
 from release_policy import install_release_policy
 install_release_policy(app,globals().get("portal_context"))
+
+# Added after the release boundary so it runs first: scheme and host are settled
+# before any same-origin, session-cookie or capability decision. No-op unless
+# the operator explicitly sets RAPHAEL_PUBLIC_ORIGIN.
+from dev_hosting import install_public_origin
+install_public_origin(app)

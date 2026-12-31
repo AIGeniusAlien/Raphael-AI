@@ -163,3 +163,53 @@ test('comparison requires explicit confirmation and submits only the exact linke
   button.listeners.click();await turn();
   assert.equal(c.calls.filter(call=>call.options.method==='POST').length,2);
 });
+
+test('exact PubMed check is version scoped, observation-only and requires separate quarantine confirmation',async()=>{
+  const url='https://pubmed.ncbi.nlm.nih.gov/123/';
+  const linked={id:23,version:1,version_sha256:'d'.repeat(64),status:'approved',title:'Synthetic PubMed source',
+    url,org:'Synthetic',source_type:'fixture',tier:'D',content:'Violet fixture',content_sha256:'e'.repeat(64),
+    license_declaration:'Synthetic permission',verification_notice:'No independent verification.',
+    discovery_provenance:{provider:'pubmed',topic:'cardiology',retrieved_at:'2026-01-01T00:00:00Z',snapshot_sha256:'f'.repeat(64),
+      query:'fixed topic',record:{id:'123',metadata_sha256:'b'.repeat(64)}}};
+  const exact={provider:'pubmed',specialty:'cardiology',observation_only:true,indexed:false,clinical_evidence:false,
+    notice:'Metadata only; no clinical currency finding.',retrieved_at:'2026-12-31T00:00:00Z',
+    records:[{id:'123',url,title:'Synthetic concern',status:'excluded_publication_type_concern',
+      publication_types_reported:['Review','Retraction Notice'],publication_type_concerns_reported:['Retraction Notice'],
+      metadata_sha256:'c'.repeat(64),discovery_receipt:'a'.repeat(43)}]};
+  const descendant=(node,predicate)=>predicate(node)?node:(node.children||[]).map(child=>descendant(child,predicate)).find(Boolean);
+  for(const enabled of [false,true]){
+    const c=controller(enabled,(path,options)=>{
+      if(path==='/api/dev/knowledge/sources/23')return {status:200,data:linked};
+      if(path==='/api/dev/knowledge/sources/23/observations'&&options.method!=='POST')
+        return {status:200,data:{count:0,observations:[]}};
+      if(path==='/api/dev/knowledge/sources/23/pubmed-check'){
+        assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64)});
+        return {status:200,data:exact};
+      }
+      assert.equal(path,'/api/dev/knowledge/sources/23/observations');
+      assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
+      return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+    },[linked]);
+    await turn();
+    const read=descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review');
+    read.listeners.click();await turn();
+    const detail=c.elements.get('source-detail');
+    const check=descendant(detail,el=>el.textContent==='Check this stored PMID');
+    assert.ok(check);assert.equal(check.disabled,!enabled);
+    check.listeners.click();await turn();
+    if(!enabled){assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);continue;}
+    assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+    assert.ok(texts(detail).some(text=>text.includes('Publication-type concern reported by PubMed: Retraction Notice')));
+    assert.equal(descendant(detail,el=>el.textContent==='Bind metadata to authorized excerpt'),undefined);
+    const compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
+    assert.equal(compare.disabled,true);
+    const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
+    const confirmation=block.children.find(el=>el.tag==='label').children[0];
+    compare.listeners.click();await turn();
+    assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+    confirmation.checked=true;confirmation.listeners.change();
+    compare.listeners.click();await turn();
+    assert.equal(c.calls.filter(call=>call.options.method==='POST').length,2);
+    assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
+  }
+});

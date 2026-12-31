@@ -5,6 +5,7 @@
   let sourceGeneration = 0;
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   let selectedReceipt = null;
+  let loadedSources = [];
   function clearBinding() {
     selectedReceipt = null;
     $('url').readOnly = false;
@@ -24,6 +25,12 @@
   }
   function provenanceText(provenance) {
     return `${provenance.provider} · ${provenance.topic} · ${provenance.record.id} · retrieved ${provenance.retrieved_at} · snapshot SHA-256 ${provenance.snapshot_sha256} · metadata only, not source-content or license verification.`;
+  }
+  function monitorText(monitor) {
+    const age = monitor.age_days === null ? 'observation age unknown' : monitor.age_days+' days since metadata observation';
+    return 'Last observed '+monitor.last_metadata_observed_at+' · '+age+
+      (monitor.recheck_due ? ' · recheck due' : '')+' · '+monitor.last_outcome.replaceAll('_',' ')+
+      ' · metadata only; clinical currency not verified.';
   }
   const element = (tag, value, className) => {
     const item = document.createElement(tag);
@@ -47,7 +54,7 @@
         generation++;
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
-        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];clearBinding();updateDiscoveryControls();
+        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();updateDiscoveryControls();
       }
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the fields and source permissions.');
     }
@@ -76,6 +83,7 @@
     const expected = generation;
     const items = await api('/knowledge/sources');
     if (generation !== expected) return;
+    loadedSources=items;
     $('sources').replaceChildren();
     $('term-source').replaceChildren(element('option', 'Select an approved source'));
     $('term-source').firstChild.value = '';
@@ -89,6 +97,7 @@
       const row = element('article');
       row.appendChild(element('h3', source.title));
       row.appendChild(element('p', `Version ${source.version} · ${source.status} · ${source.source_date || 'publication date unknown'}`, 'meta'));
+      if (source.metadata_monitor) row.appendChild(element('p',monitorText(source.metadata_monitor),'meta'));
       const review = element('button', 'Read excerpt and review');
       review.type = 'button';
       review.addEventListener('click', () => action(() => showSource(source.id)));
@@ -114,6 +123,19 @@
       holder.appendChild(element('p', provenanceText(source.discovery_provenance), 'meta'));
       holder.appendChild(element('pre', JSON.stringify(source.discovery_provenance.record, null, 2)));
       holder.appendChild(element('p', 'Fixed discovery query: '+source.discovery_provenance.query));
+      if (source.metadata_monitor) holder.appendChild(element('p',monitorText(source.metadata_monitor),'meta'));
+      const history=await api(`/knowledge/sources/${id}/observations`);
+      if (sourceGeneration !== expected || generation !== session) return;
+      const trail=element('section');trail.appendChild(element('h4','Metadata observation history'));
+      trail.appendChild(element('p',history.count+' recorded comparisons; showing up to 20. No clinical currency or retraction finding.'));
+      for(const observation of history.observations){
+        const details=element('details');
+        details.appendChild(element('summary',observation.observed_at+' · '+observation.outcome.replaceAll('_',' ')));
+        details.appendChild(element('p','Recorded by '+observation.recorded_by_username+' · snapshot SHA-256 '+observation.snapshot_sha256,'meta'));
+        details.appendChild(element('pre',JSON.stringify(observation.snapshot.record,null,2)));
+        trail.appendChild(details);
+      }
+      holder.appendChild(trail);
     }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
@@ -159,6 +181,7 @@
       section.appendChild(sourceLink(hit.url));
       section.appendChild(element('p', `Version ${hit.source_version} · ${hit.reviewed_by} · lexical query coverage ${Math.round(hit.score * 100)}% · ${hit.freshness_status}`, 'meta'));
       if (hit.discovery_provenance) section.appendChild(element('p', provenanceText(hit.discovery_provenance),'meta'));
+      if (hit.metadata_monitor) section.appendChild(element('p',monitorText(hit.metadata_monitor),'meta'));
       section.appendChild(element('pre', hit.text));
       const resolve = element('button', 'Resolve stored citation and checksum'); resolve.type = 'button';
       resolve.addEventListener('click', () => action(async () => {
@@ -168,6 +191,7 @@
           element('p', `Version ${citation.version}; reviewed by ${citation.reviewed_by}; SHA-256 ${citation.content_sha256}`, 'meta'),
           element('pre', citation.body));
         if (citation.discovery_provenance) $('citation').appendChild(element('p',provenanceText(citation.discovery_provenance),'meta'));
+        if (citation.metadata_monitor) $('citation').appendChild(element('p',monitorText(citation.metadata_monitor),'meta'));
       }));
       section.appendChild(resolve); $('results').appendChild(section);
     }
@@ -257,6 +281,45 @@
     $('genomics-resources').replaceChildren();
     for(const resource of data.resources){const row=element('p');const link=sourceLink(resource.url);link.textContent=resource.name;row.append(link,document.createTextNode(' — '+resource.notice));$('genomics-resources').append(row);}
   }
+  function comparisonControl(row,provider,item,expected) {
+    const linked=loadedSources.find(source=>source.status==='approved' && source.url===item.url
+      && source.discovery_provenance?.provider===provider && source.discovery_provenance.record.id===item.id);
+    if(!linked)return;
+    const oldHash=linked.discovery_provenance.record.metadata_sha256;
+    const changed=oldHash!==item.metadata_sha256;
+    const block=element('section');
+    block.appendChild(element('h4','Compare with approved source version '+linked.version));
+    block.appendChild(element('p',(changed?'Metadata fingerprint changed.':'Metadata fingerprint matches.')+
+      ' This is not a content, rights, clinical currency or retraction finding.'));
+    block.appendChild(element('p','Stored metadata SHA-256: '+oldHash,'meta'));
+    const label=element('label',undefined,'checkbox'),check=element('input');check.type='checkbox';
+    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval; a new reviewed excerpt is required.'));
+    block.appendChild(label);
+    const button=element('button','Record metadata comparison');button.type='button';button.disabled=true;
+    let busy=false,recorded=false;
+    check.addEventListener('change',()=>{button.disabled=busy||recorded||!check.checked;});
+    button.addEventListener('click',()=>action(async()=>{
+      if(generation!==expected||!check.checked||busy||recorded)return;
+      busy=true;button.disabled=true;
+      try {
+        const result=await api(`/knowledge/sources/${linked.id}/observations`,{
+          version_sha256:linked.version_sha256,discovery_receipt:item.discovery_receipt,confirm_quarantine_if_changed:true
+        });
+        if(generation!==expected)return;
+        recorded=true;
+        if(result.status!=='approved'){$('results').replaceChildren();$('citation').replaceChildren();}
+        $('source-detail').replaceChildren();
+        await loadSources();
+        if(generation!==expected)return;
+        status(result.observation.outcome==='metadata_changed_quarantined'
+          ? 'Changed metadata recorded; approved version revoked from active retrieval. Submit and review a new authorized excerpt.'
+          : result.status!=='approved'
+            ? 'Metadata comparison already recorded; this source is no longer approved for active retrieval.'
+            : 'Metadata comparison recorded. Matching metadata does not establish content currency or clinical validity.');
+      } finally {busy=false;button.disabled=recorded||!check.checked;}
+    }));
+    block.appendChild(button);row.appendChild(block);
+  }
   async function discover() {
     if(!discoveryEnabled || discoveryBusy)return;
     const provider=$('discovery-provider').value, topic=$('discovery-specialty').value;
@@ -284,6 +347,7 @@
           const bind = element('button','Bind metadata to authorized excerpt'); bind.type='button';
           bind.addEventListener('click',()=>action(async()=>{if(generation===expected)attachCandidate(provider,item,data.receipt_ttl_seconds);}));
           row.appendChild(bind);
+          comparisonControl(row,provider,item,expected);
         }
         $('discovery-results').append(row);
       }

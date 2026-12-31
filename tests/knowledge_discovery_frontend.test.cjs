@@ -19,7 +19,7 @@ const result = {
     last_update_post_date_reported:null,has_results_reported:null,metadata_sha256:'0'.repeat(64)}],
   excluded:[],
 };
-function controller(enabled, reply) {
+function controller(enabled, reply, sources=[]) {
   const elements = new Map(), calls = [];
   function node(tag) {
     return {
@@ -39,7 +39,7 @@ function controller(enabled, reply) {
   }
   const routes={
     '/api/dev/session':{username:'synthetic',tenant:'demo',role:'clinician'},
-    '/api/dev/knowledge/sources':[],
+    '/api/dev/knowledge/sources':sources,
     '/api/dev/knowledge/status':{approved_chunks:0,source_versions_by_status:{},coverage:'None'},
     '/api/dev/knowledge/terms':{terms:[]},
     '/api/dev/knowledge/terms/coverage':{facets:[]},
@@ -130,4 +130,36 @@ test('candidate binding is explicit, locks canonical URL, never submits an excer
   c.elements.get('clear-provenance').listeners.click();
   assert.equal(c.elements.get('url').readOnly,false);
   assert.match(c.elements.get('intake-provenance').textContent,/Manual excerpt/);
+});
+
+
+test('comparison requires explicit confirmation and submits only the exact linked version and receipt',async()=>{
+  const candidate={...result,receipt_ttl_seconds:900,records:[{...result.records[0],discovery_receipt:'a'.repeat(43)}]};
+  const linked={id:17,version:2,version_sha256:'b'.repeat(64),status:'approved',title:'Synthetic approved source',
+    url:result.records[0].url,discovery_provenance:{provider:'clinicaltrials',record:{id:'NCT00000001',metadata_sha256:'c'.repeat(64)}},
+    metadata_monitor:{age_days:90,last_metadata_observed_at:'2026-10-01T00:00:00Z',recheck_due:true,last_outcome:'initial_snapshot_only'}};
+  const c=controller(true,(path,options)=>{
+    if(path==='/api/dev/knowledge/discovery/clinicaltrials')return {status:200,data:candidate};
+    assert.equal(path,'/api/dev/knowledge/sources/17/observations');
+    assert.deepEqual(JSON.parse(options.body),{version_sha256:'b'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
+    linked.status='revoked';
+    return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+  },[linked]);
+  await turn();
+  assert.ok(texts(c.elements.get('sources')).some(text=>text.includes('recheck due')));
+  c.select('clinicaltrials');c.submit();await turn();
+  const block=c.elements.get('discovery-results').children[0].children.find(item=>item.tag==='section');
+  assert.ok(texts(block).some(text=>text.includes('Metadata fingerprint changed')));
+  const button=block.children.find(item=>item.tag==='button');
+  const check=block.children.find(item=>item.tag==='label').children[0];
+  assert.equal(button.disabled,true);
+  button.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+  check.checked=true;check.listeners.change();assert.equal(button.disabled,false);
+  button.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,2);
+  assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
+  assert.equal(button.disabled,true);
+  button.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,2);
 });

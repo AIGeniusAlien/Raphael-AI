@@ -1,0 +1,68 @@
+"""Deterministic comparison of normalized registry metadata, not clinical truth."""
+from datetime import datetime, timezone
+
+from pubmed.provenance import candidate_url, canonical_json, sha256
+
+RECHECK_DAYS = 90  # development review cadence, not a medical freshness standard
+
+
+def timestamp(value):
+    if not isinstance(value, str) or len(value) > 40:
+        raise ValueError("Invalid metadata observation timestamp.")
+    result = datetime.fromisoformat(value)
+    if result.utcoffset() is None:
+        raise ValueError("Observation timestamp requires a timezone.")
+    return result.astimezone(timezone.utc)
+
+
+def validated_metadata(snapshot):
+    if (not isinstance(snapshot, dict) or snapshot.get("schema") != "raphael-discovery-provenance-v1"
+            or snapshot.get("verification") != "server_observed_metadata_only"):
+        raise ValueError("Unsupported discovery snapshot.")
+    provider, record = snapshot.get("provider"), snapshot.get("record")
+    if provider not in {"pubmed", "clinvar", "clinicaltrials"} or not isinstance(record, dict):
+        raise ValueError("Unsupported metadata identity.")
+    identity = (provider, record.get("id"), record.get("url"))
+    if candidate_url(provider, record.get("id")) != record.get("url"):
+        raise ValueError("Metadata identity mismatch.")
+    fingerprint = record.get("metadata_sha256")
+    if fingerprint != sha256(canonical_json({k: v for k, v in record.items() if k != "metadata_sha256"})):
+        raise ValueError("Metadata fingerprint mismatch.")
+    return identity, fingerprint, timestamp(snapshot.get("retrieved_at"))
+
+
+def compare_observation(original, candidate, last_observed_at=None):
+    """A newer observation must be for the exact same source identity.
+
+    Topic/query may differ. A fresh timestamp does not itself imply changed
+    metadata, and matching metadata does not establish original content currency.
+    """
+    prior_identity, prior_hash, prior_at = validated_metadata(original)
+    identity, digest, observed_at = validated_metadata(candidate)
+    if prior_identity != identity:
+        raise ValueError("Observation is for another source.")
+    if last_observed_at is not None:
+        prior_at = max(prior_at, timestamp(last_observed_at))
+    if observed_at <= prior_at:
+        raise ValueError("Observation must be newer than the recorded snapshot.")
+    return ("metadata_unchanged" if digest == prior_hash else "metadata_changed_quarantined",
+            observed_at.isoformat())
+
+
+def monitor_summary(original, last_observed_at=None, outcome=None, *, now=None):
+    """Operational age reminder; never a claim of guideline currency."""
+    _, _, at = validated_metadata(original)
+    if last_observed_at is not None:
+        at = timestamp(last_observed_at)
+    now = now if now is not None else datetime.now(timezone.utc)
+    if now.utcoffset() is None:
+        raise ValueError("Current timestamp must be timezone aware.")
+    days = (now - at).days
+    return {
+        "last_metadata_observed_at": at.isoformat(),
+        "age_days": days if days >= 0 else None,
+        "recheck_due": days < 0 or days >= RECHECK_DAYS,
+        "recheck_after_days": RECHECK_DAYS,
+        "last_outcome": outcome or "initial_snapshot_only",
+        "clinical_currency_verified": False,
+    }

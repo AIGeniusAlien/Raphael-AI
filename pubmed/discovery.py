@@ -7,11 +7,14 @@ or proof of license or specialty competence.
 from pubmed.client import esearch_pubmed, esummary_pubmed
 from pubmed.specialty_catalog import SPECIALTIES
 from pubmed.research_registries import fingerprint, envelope
+from pubmed.provenance import candidate_url, publication_type_concerns
 
 NOTICE = ("PubMed bibliographic metadata only; no full text, source reuse permission, clinical "
           "claim verification or clinical recommendation. Review original publications before "
           "adding an independently authorized excerpt to the evidence workflow.")
-EXCLUDED = {"retractedpublication", "retractionofpublication", "expressionofconcern"}
+EXACT_NOTICE = ("Exact PubMed publication-type metadata check only. Reported concern labels require review; "
+                "absence of a label is not proof of no retraction, no linked notice or clinical currency. "
+                "Observation only; cannot be used for excerpt intake or indexing.")
 GENOMICS_RESOURCES = [
     {"name": "ClinVar", "url": "https://www.ncbi.nlm.nih.gov/clinvar/",
      "notice": "Submitted variant classifications and review status; conflicts may exist. Not patient-specific interpretation."},
@@ -35,26 +38,54 @@ async def discover(specialty, limit=10):
     ids = await esearch_pubmed(query, retmax=limit)
     response = await esummary_pubmed(ids)
     result = response.get("result", {})
-    if not isinstance(result, dict) or (ids and "result" not in response):
+    if response.get("error") or not isinstance(result, dict) or (ids and "result" not in response):
         raise ValueError("Malformed PubMed summary.")
     records, excluded = [], []
     for identifier in ids:
-        item = result.get(identifier)
-        if not isinstance(item, dict) or item.get("uid") != identifier:
-            excluded.append({"pmid": identifier, "reason": "summary_unavailable"})
+        try:
+            record = publication_record(identifier, result.get(identifier))
+        except ValueError as exc:
+            excluded.append({"pmid": identifier, "reason": str(exc)})
             continue
-        title, date, classifications = item.get("title"), item.get("pubdate", ""), item.get("pubtype", [])
-        if (not isinstance(title, str) or not title.strip() or len(title) > 2000
-                or not isinstance(date, str) or len(date) > 100
-                or not isinstance(classifications, list) or not classifications or len(classifications) > 30
-                or any(not isinstance(value, str) or not value.strip() or len(value) > 150 for value in classifications)):
-            excluded.append({"pmid": identifier, "reason": "malformed_summary"})
-            continue
-        if any("".join(c for c in value.casefold() if c.isalnum()) in EXCLUDED for value in classifications):
+        if record["status"] == "excluded_publication_type_concern":
             excluded.append({"pmid": identifier, "reason": "retraction_or_expression_of_concern"})
             continue
-        records.append(fingerprint({"id": identifier, "pmid": identifier, "title": title, "publication_date_reported": date,
-                        "publication_types_reported": classifications,
-                        "url": f"https://pubmed.ncbi.nlm.nih.gov/{identifier}/",
-                        "status": "unreviewed_bibliographic_candidate"}))
+        records.append(record)
     return envelope("pubmed", specialty, label, query, records, excluded, NOTICE)
+
+
+def publication_record(identifier, item):
+    """Normalize one ESummary record consistently across discovery and recheck."""
+    url = candidate_url("pubmed", identifier)
+    if not isinstance(item, dict) or item.get("uid") != identifier or item.get("error"):
+        raise ValueError("summary_unavailable")
+    title, date, classifications = item.get("title"), item.get("pubdate", ""), item.get("pubtype", [])
+    if (not isinstance(title, str) or not title.strip() or len(title) > 2000
+            or not isinstance(date, str) or len(date) > 100
+            or not isinstance(classifications, list) or not classifications or len(classifications) > 30
+            or any(not isinstance(value, str) or not value.strip() or len(value) > 150 for value in classifications)):
+        raise ValueError("malformed_summary")
+    concerns = publication_type_concerns(classifications)
+    record = {"id": identifier, "pmid": identifier, "title": title, "publication_date_reported": date,
+              "publication_types_reported": classifications, "url": url,
+              "status": "excluded_publication_type_concern" if concerns else "unreviewed_bibliographic_candidate"}
+    if concerns:
+        record["publication_type_concerns_reported"] = concerns
+    return fingerprint(record)
+
+
+async def recheck_pubmed(identifier, specialty):
+    """One stored PMID, no text search, no notices inferred from absence."""
+    candidate_url("pubmed", identifier)
+    if specialty not in SPECIALTIES:
+        raise ValueError("Unknown stored PubMed topic.")
+    response = await esummary_pubmed([identifier])
+    result = response.get("result")
+    # If the provider supplies its UID list it must correspond exactly.
+    if (response.get("error") or not isinstance(result, dict)
+            or set(result) - {identifier, "uids"}
+            or ("uids" in result and result["uids"] != [identifier])):
+        raise ValueError("summary_unavailable")
+    record = publication_record(identifier, result.get(identifier))
+    return envelope("pubmed", specialty, SPECIALTIES[specialty][0],
+                    "PubMed ESummary exact PMID " + identifier, [record], [], EXACT_NOTICE)

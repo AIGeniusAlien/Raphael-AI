@@ -33,6 +33,23 @@ def candidate_url(provider, identifier):
     raise ValueError("Invalid registry identifier.")
 
 
+# NLM renamed "Retraction of Publication" to "Retraction Notice"; preserve
+# both terms, distinguish a notice from a retracted publication, and do not
+# infer publication status from title keywords or an absent summary.
+PUBMED_CONCERN_TYPES = {
+    "retractedpublication", "retractionofpublication", "retractionnotice",
+    "noticeofretraction", "retractionstatement", "statementofretraction",
+    "expressionofconcern",
+}
+
+
+def publication_type_concerns(values):
+    if not isinstance(values, list):
+        return []
+    return [value for value in values if isinstance(value, str)
+            and "".join(c for c in value.casefold() if c.isalnum()) in PUBMED_CONCERN_TYPES]
+
+
 class DiscoveryReceipts:
     """Bounded, process-local cache of normalized server discovery snapshots."""
     def __init__(self, *, capacity=128, ttl=900, clock=time.monotonic):
@@ -42,7 +59,15 @@ class DiscoveryReceipts:
         self.entries = OrderedDict()
         self.lock = threading.Lock()
 
-    def issue(self, result, provider, topic, scope, limit):
+    def issue(self, result, provider, topic, scope, limit, *, observation_binding=None):
+        # A direct source check is observation-only and additionally tied to
+        # the exact stored evidence version, never usable for excerpt intake.
+        if observation_binding is not None and (
+                not isinstance(observation_binding, tuple) or len(observation_binding) != 2
+                or type(observation_binding[0]) is not int or observation_binding[0] < 1
+                or not isinstance(observation_binding[1], str)
+                or not re.fullmatch(r"[a-f0-9]{64}", observation_binding[1])):
+            raise ValueError("Invalid observation version binding.")
         if (not isinstance(result, dict) or result.get("provider") != provider
                 or result.get("specialty") != topic or result.get("indexed") is not False
                 or result.get("clinical_evidence") is not False
@@ -68,6 +93,10 @@ class DiscoveryReceipts:
                     or len(metadata["title"]) > 2000
                     or digest != sha256(canonical_json(metadata))):
                 raise ValueError("Invalid metadata identity or fingerprint.")
+            if provider == "pubmed" and observation_binding is None and (
+                    publication_type_concerns(metadata.get("publication_types_reported"))
+                    or metadata.get("status") == "excluded_publication_type_concern"):
+                raise ValueError("Concern metadata requires an observation-only receipt.")
             seen.add(identifier)
             snapshot = canonical_json({"schema": "raphael-discovery-provenance-v1",
                 "provider": provider, "topic": topic, "query": query, "retrieved_at": retrieved,
@@ -81,21 +110,23 @@ class DiscoveryReceipts:
             self._expire(now)
             for record, snapshot in prepared:
                 receipt = secrets.token_urlsafe(32)
-                self.entries[receipt] = (now + self.ttl, scope, snapshot)
+                self.entries[receipt] = (now + self.ttl, scope, snapshot, observation_binding)
                 while len(self.entries) > self.capacity:
                     self.entries.popitem(last=False)
                 issued.append({**record, "discovery_receipt": receipt})
-        return {**result, "records": issued, "receipt_ttl_seconds": self.ttl}
+        return {**result, "records": issued, "receipt_ttl_seconds": self.ttl,
+                **({"observation_only": True} if observation_binding is not None else {})}
 
     def _expire(self, now):
         while self.entries and next(iter(self.entries.values()))[0] <= now:
             self.entries.popitem(last=False)
 
-    def resolve(self, receipt, scope, url):
+    def resolve(self, receipt, scope, url, *, observation_binding=None):
         with self.lock:
             self._expire(self.clock())
             entry = self.entries.get(receipt)
-            if entry is None or entry[1] != scope:
+            if (entry is None or entry[1] != scope
+                    or (entry[3] is not None and entry[3] != observation_binding)):
                 raise ValueError("Discovery receipt unavailable.")
             snapshot = entry[2]
         if json.loads(snapshot)["record"]["url"] != url:

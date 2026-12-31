@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import tempfile
+import struct
+import zlib
 import unittest
 from unittest.mock import patch
 
@@ -11,12 +13,11 @@ import numpy as np
 import pydicom
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from PIL import Image
 from pydicom.dataset import FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 from sqlalchemy import create_engine, text
 
-from dev_imaging import MAX_DICOM, init_imaging_schema, install_imaging, preview_png, validate_dicom
+from dev_imaging import _encode_grayscale_png, MAX_DICOM, init_imaging_schema, install_imaging, preview_png, validate_dicom
 from dev_portal import create_dev_user, init_portal_schema, install_dev_portal
 
 
@@ -48,18 +49,58 @@ def synthetic_dicom(*, frames=1, photo="MONOCHROME2", **fields):
     return output.getvalue()
 
 
+def decode_fixture_png(data):
+    """Independent readback of the bounded grayscale PNG fixture; verify CRCs."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    chunks = []
+    while pos < len(data):
+        length = struct.unpack_from(">I", data, pos)[0]
+        kind = data[pos + 4:pos + 8]
+        payload = data[pos + 8:pos + 8 + length]
+        crc = struct.unpack_from(">I", data, pos + 8 + length)[0]
+        assert zlib.crc32(kind + payload) == crc
+        chunks.append((kind, payload))
+        pos += 12 + length
+    assert pos == len(data)
+    assert [kind for kind, _ in chunks] == [b"IHDR", b"IDAT", b"IEND"]
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", chunks[0][1])
+    assert (depth, color, compression, filtering, interlace) == (8, 0, 0, 0, 0)
+    assert chunks[2][1] == b""
+    scanlines = zlib.decompress(chunks[1][1])
+    assert len(scanlines) == height * (width + 1)
+    assert all(scanlines[row * (width + 1)] == 0 for row in range(height))
+    pixels = [pixel for row in range(height)
+              for pixel in scanlines[row * (width + 1) + 1:(row + 1) * (width + 1)]]
+    return (width, height), pixels
+
+
 class PixelTests(unittest.TestCase):
     def test_actual_pixels_render_as_png_and_frames_are_bounded(self):
         data = synthetic_dicom(frames=2)
         _, meta = validate_dicom(data)
         self.assertEqual((meta["rows"], meta["columns"], meta["frames"]), (2, 3, 2))
-        image = Image.open(io.BytesIO(preview_png(data, 1)))
-        self.assertEqual(image.size, (3, 2))
-        self.assertEqual(list(image.getdata()), [0, 51, 102, 153, 204, 255])
-        inverted = Image.open(io.BytesIO(preview_png(synthetic_dicom(photo="MONOCHROME1"))))
-        self.assertEqual(list(inverted.getdata()), [255, 204, 153, 102, 51, 0])
+        size, pixels = decode_fixture_png(preview_png(data, 1))
+        self.assertEqual(size, (3, 2))
+        self.assertEqual(pixels, [0, 51, 102, 153, 204, 255])
+        _, inverted = decode_fixture_png(preview_png(synthetic_dicom(photo="MONOCHROME1")))
+        self.assertEqual(inverted, [255, 204, 153, 102, 51, 0])
         with self.assertRaisesRegex(ValueError, "out of range"):
             preview_png(data, 2)
+
+    def test_png_encoder_rejects_invalid_shapes_and_types(self):
+        for pixels in (np.zeros((0, 3), dtype=np.uint8), np.zeros((2049, 1), dtype=np.uint8),
+                       np.zeros((2, 3, 3), dtype=np.uint8), np.zeros((2, 3), dtype=np.int16)):
+            with self.subTest(shape=pixels.shape, dtype=pixels.dtype):
+                with self.assertRaises(ValueError):
+                    _encode_grayscale_png(pixels)
+
+    def test_png_encoder_handles_noncontiguous_pixels_and_constant_images(self):
+        pixels = np.arange(24, dtype=np.uint8).reshape((4, 6))[:, ::2]
+        self.assertEqual(decode_fixture_png(_encode_grayscale_png(pixels)),
+                         ((3, 4), pixels.flatten().tolist()))
+        source = synthetic_dicom(PixelData=np.ones(6, dtype="<u2").tobytes())
+        self.assertEqual(decode_fixture_png(preview_png(source)), ((3, 2), [0] * 6))
 
     def test_invalid_and_non_synthetic_datasets_are_rejected(self):
         for data in (b"not dicom", synthetic_dicom(PatientIdentityRemoved="NO"),
@@ -155,7 +196,7 @@ class ImagingApiTests(unittest.TestCase):
         image = self.client.get(f"/api/dev/imaging/studies/{study['id']}/preview.png")
         self.assertEqual(image.status_code, 200)
         self.assertEqual(image.headers["content-type"], "image/png")
-        self.assertEqual(Image.open(io.BytesIO(image.content)).size, (3, 2))
+        self.assertEqual(decode_fixture_png(image.content)[0], (3, 2))
         self.assertEqual(self.client.get(f"/api/dev/imaging/studies/{study['id']}/preview.png?frame=2").status_code, 422)
         with self.engine.connect() as c:
             events = set(c.execute(text("SELECT event FROM dev_audit")).scalars())

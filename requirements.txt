@@ -18,7 +18,7 @@ qdrant-client==1.9.1
 torch==2.15.0
 sentence-transformers==6.2.0
 numpy==1.26.4
-pypdf==6.21.4
+pypdf==7.2.0
 
 # Auth (JWT and encrypted TOTP enrollment)
 cryptography==50.0.2
@@ -27,16 +27,16 @@ passlib[bcrypt]==1.7.4
 
 # DICOM helpers
 pydicom==3.0.2
-pillow==13.0.0
 
 # Billing scaffold
 stripe==10.12.0
 
 # Security-sensitive transitive pins
 starlette==1.10.0
-transformers==5.20.2
-filelock==4.2.4
+transformers==5.25.0
+filelock==4.3.0
 setuptools==84.2.1
+opentelemetry-api==1.45.2
 
 pyasn1==0.6.5
 

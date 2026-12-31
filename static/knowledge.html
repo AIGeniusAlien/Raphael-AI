@@ -60,6 +60,8 @@
     <section aria-labelledby="intake-title">
       <h2 id="intake-title">Intake an authorized excerpt</h2>
       <p>Paste only material you may legally use in this synthetic development environment. No URL fetch or restricted-resource scraping takes place. New sources remain pending until explicit content review.</p>
+      <p id="intake-provenance" role="status">Manual excerpt; no server-observed discovery snapshot attached.</p>
+      <button id="clear-provenance" type="button" hidden>Remove discovery binding</button>
       <form id="source-form">
         <label for="title">Source title</label><input id="title" required maxlength="300">
         <label for="url">Public HTTPS source URL, without credentials</label><input id="url" type="url" required maxlength="2048">

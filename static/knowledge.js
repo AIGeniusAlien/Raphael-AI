@@ -4,6 +4,27 @@
   let generation = 0;
   let sourceGeneration = 0;
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
+  let selectedReceipt = null;
+  function clearBinding() {
+    selectedReceipt = null;
+    $('url').readOnly = false;
+    $('intake-provenance').textContent = 'Manual excerpt; no server-observed discovery snapshot attached.';
+    $('clear-provenance').hidden = true;
+  }
+  function attachCandidate(provider,item,ttl) {
+    if ($('content').value.trim() || $('license').value.trim() || $('permission').checked)
+      throw new Error('Clear the previous supplied excerpt and permission declaration before binding another candidate.');
+    selectedReceipt = item.discovery_receipt;
+    $('url').value = item.url;
+    $('url').readOnly = true;
+    $('title').value = item.title.slice(0,300);
+    $('intake-provenance').textContent = provider+' '+item.id+' — server-observed metadata snapshot selected; receipt expires within '+ttl+' seconds. Supply a separately authorized excerpt and review the original record.';
+    $('clear-provenance').hidden = false;
+    status('Discovery metadata selected for pending intake. Nothing has been indexed.');
+  }
+  function provenanceText(provenance) {
+    return `${provenance.provider} · ${provenance.topic} · ${provenance.record.id} · retrieved ${provenance.retrieved_at} · snapshot SHA-256 ${provenance.snapshot_sha256} · metadata only, not source-content or license verification.`;
+  }
   const element = (tag, value, className) => {
     const item = document.createElement(tag);
     if (value !== undefined) item.textContent = String(value);
@@ -26,7 +47,7 @@
         generation++;
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
-        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];updateDiscoveryControls();
+        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];clearBinding();updateDiscoveryControls();
       }
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the fields and source permissions.');
     }
@@ -89,18 +110,25 @@
     holder.appendChild(element('p', `Version SHA-256: ${source.version_sha256}`, 'meta'));
     holder.appendChild(element('p', `Permission declaration: ${source.license_declaration}`));
     holder.appendChild(element('p', source.verification_notice, 'warning'));
+    if (source.discovery_provenance) {
+      holder.appendChild(element('p', provenanceText(source.discovery_provenance), 'meta'));
+      holder.appendChild(element('pre', JSON.stringify(source.discovery_provenance.record, null, 2)));
+      holder.appendChild(element('p', 'Fixed discovery query: '+source.discovery_provenance.query));
+    }
     holder.appendChild(element('pre', source.content));
+    if (source.status === 'revoked' || source.status === 'superseded') return;
     const label = element('label', undefined, 'checkbox');
     const checked = document.createElement('input'); checked.type = 'checkbox';
     label.appendChild(checked);
-    label.appendChild(element('span', 'I reviewed this supplied excerpt and its permission declaration. Approval is a clinician attestation, not independent verification.'));
+    label.appendChild(element('span', 'I reviewed this supplied excerpt, its permission declaration and any attached discovery snapshot against the original source. Approval is a clinician attestation, not independent verification.'));
     holder.appendChild(label);
     const approve = element('button', 'Approve this version for local retrieval'); approve.type = 'button';
     approve.disabled = true;
     checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
     approve.addEventListener('click', () => action(async () => {
       if (sourceGeneration !== expected || generation !== session || !checked.checked) return;
-      await api(`/knowledge/sources/${id}/approve`, {});
+      await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
+        {version_sha256:source.version_sha256, provenance_reviewed:true} : {});
       if (generation !== session || sourceGeneration !== expected) return;
       await loadSources(); await showSource(id);
       status('Version explicitly reviewed for local retrieval. No legal or clinical certification is implied.');
@@ -130,6 +158,7 @@
       section.appendChild(element('h3', hit.title));
       section.appendChild(sourceLink(hit.url));
       section.appendChild(element('p', `Version ${hit.source_version} · ${hit.reviewed_by} · lexical query coverage ${Math.round(hit.score * 100)}% · ${hit.freshness_status}`, 'meta'));
+      if (hit.discovery_provenance) section.appendChild(element('p', provenanceText(hit.discovery_provenance),'meta'));
       section.appendChild(element('pre', hit.text));
       const resolve = element('button', 'Resolve stored citation and checksum'); resolve.type = 'button';
       resolve.addEventListener('click', () => action(async () => {
@@ -138,6 +167,7 @@
         $('citation').replaceChildren(element('h3', 'Resolved stored excerpt'), sourceLink(citation.url),
           element('p', `Version ${citation.version}; reviewed by ${citation.reviewed_by}; SHA-256 ${citation.content_sha256}`, 'meta'),
           element('pre', citation.body));
+        if (citation.discovery_provenance) $('citation').appendChild(element('p',provenanceText(citation.discovery_provenance),'meta'));
       }));
       section.appendChild(resolve); $('results').appendChild(section);
     }
@@ -151,9 +181,10 @@
       tier: $('tier').value, evidence_strength: $('strength').value || null,
       source_date: $('source-date').value || null, license_declaration: $('license').value.trim(),
       content: $('content').value, permission_attested: $('permission').checked,
+      ...(selectedReceipt ? {discovery_receipt:selectedReceipt} : {}),
     });
     if (generation !== expected) return;
-    $('source-form').reset();
+    $('source-form').reset(); clearBinding();
     await loadSources(); await showSource(source.id);
     status(source.deduplicated ? 'Identical immutable version already exists; no duplicate was created.' : 'Pending version saved. Read the excerpt and explicitly review it before retrieval.');
   }
@@ -248,6 +279,12 @@
         if(provider==='clinvar')row.append(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+' · Original record and classification review required.'));
         if(provider==='clinicaltrials')row.append(element('p','Registry-reported status: '+item.overall_status_reported+' · Last update: '+(item.last_update_post_date_reported||'Unavailable')+' · Results reported: '+(item.has_results_reported===null?'Unknown':item.has_results_reported?'Yes':'No')));
         row.append(element('p','Unreviewed metadata candidate — inspect the original and separately attest reuse permission before submitting an excerpt.'),element('p','Displayed metadata SHA-256: '+item.metadata_sha256,'meta'));
+        if (typeof item.discovery_receipt === 'string' && /^[A-Za-z0-9_-]{43}$/.test(item.discovery_receipt)
+            && Number.isInteger(data.receipt_ttl_seconds) && data.receipt_ttl_seconds > 0) {
+          const bind = element('button','Bind metadata to authorized excerpt'); bind.type='button';
+          bind.addEventListener('click',()=>action(async()=>{if(generation===expected)attachCandidate(provider,item,data.receipt_ttl_seconds);}));
+          row.appendChild(bind);
+        }
         $('discovery-results').append(row);
       }
       if(data.excluded.length)$('discovery-results').append(element('p',data.excluded.length+' incomplete, malformed, duplicate or concern results excluded.'));
@@ -272,6 +309,7 @@
     $('discovery-form').addEventListener('submit',event=>{event.preventDefault();action(discover);});
     $('discovery-provider').addEventListener('change',selectDiscoveryProvider);
     $('discovery-specialty').addEventListener('change',()=>$('discovery-results').replaceChildren());
+    $('clear-provenance').addEventListener('click', clearBinding);
     $('refresh').addEventListener('click', () => action(loadSources));
     const user = await api('/session');
     $('account').textContent = `${user.username} · ${user.tenant} · ${user.role}`;

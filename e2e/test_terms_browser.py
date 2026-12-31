@@ -66,10 +66,10 @@ class TermsBrowserTests(unittest.TestCase):
                                 calls.append(route.request.post_data_json)
                                 route.fulfill(json={'provider':'clinicaltrials','specialty':'gene_therapy',
                                     'retrieved_at':'2026-12-31T00:00:00Z','clinical_evidence':False,'indexed':False,
-                                    'notice':'Synthetic registry metadata; not clinical evidence.','excluded':[],
+                                    'notice':'Synthetic registry metadata; not clinical evidence.','excluded':[],'receipt_ttl_seconds':900,
                                     'records':[{'id':'NCT00000001','title':'Synthetic registry candidate',
                                     'url':'https://clinicaltrials.gov/study/NCT00000001','overall_status_reported':'UNKNOWN',
-                                    'last_update_post_date_reported':None,'has_results_reported':None,'metadata_sha256':'0'*64}]})
+                                    'last_update_post_date_reported':None,'has_results_reported':None,'metadata_sha256':'0'*64,'discovery_receipt':'a'*43}]})
                             page.route('**/api/dev/knowledge/discovery/clinicaltrials',trial_fixture)
                             page.reload();expect(page.locator('#discover')).to_be_enabled()
                             page.locator('#discovery-provider').select_option('clinicaltrials')
@@ -77,6 +77,14 @@ class TermsBrowserTests(unittest.TestCase):
                             page.locator('#discover').click()
                             expect(page.locator('#discovery-results')).to_contain_text('Synthetic registry candidate')
                             expect(page.locator('#discovery-results')).to_contain_text('Unreviewed metadata candidate')
+                            page.get_by_role('button',name='Bind metadata to authorized excerpt').click()
+                            expect(page.locator('#intake-provenance')).to_contain_text('NCT00000001')
+                            expect(page.locator('#url')).to_have_value('https://clinicaltrials.gov/study/NCT00000001')
+                            expect(page.locator('#url')).not_to_be_editable()
+                            expect(page.locator('#content')).to_have_value('')
+                            expect(page.locator('#permission')).not_to_be_checked()
+                            page.locator('#clear-provenance').click()
+                            expect(page.locator('#url')).to_be_editable()
                             self.assertEqual(calls,[{'specialty':'gene_therapy','limit':10}])
                             self.assertEqual(len(context.request.get('/api/dev/knowledge/sources').json()),1)
                             self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))

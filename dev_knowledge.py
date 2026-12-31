@@ -22,7 +22,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_
 from sqlalchemy import text
 
 from database import execute_sqlite_script
-from dev_portal import _require_synthetic
+from dev_portal import _require_synthetic, COOKIE_NAME
+from pubmed.provenance import DiscoveryReceipts, sha256
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dev_evidence_sources (
@@ -49,6 +50,11 @@ CREATE TABLE IF NOT EXISTS dev_evidence_sources (
  reviewed_at TEXT,
  UNIQUE(tenant,url,version),
  UNIQUE(tenant,url,version_sha256)
+);
+CREATE TABLE IF NOT EXISTS dev_evidence_discovery (
+ source_id INTEGER PRIMARY KEY REFERENCES dev_evidence_sources(id),
+ snapshot_json TEXT NOT NULL,
+ snapshot_sha256 TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS dev_evidence_chunks (
  chunk_id TEXT PRIMARY KEY,
@@ -118,6 +124,7 @@ class SourceIn(BaseModel):
     jurisdiction: str = Field(default="Unspecified", min_length=1, max_length=100)
     source_date: date | None = None
     evidence_strength: Literal["high", "moderate", "low", "very_low"] | None = None
+    discovery_receipt: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
 
     @field_validator("url")
     @classmethod
@@ -137,6 +144,12 @@ class SourceIn(BaseModel):
         if value is not None and value > datetime.now(timezone.utc).date():
             raise ValueError("Publication date cannot be in the future.")
         return value
+
+
+class SourceReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    provenance_reviewed: StrictBool = False
 
 
 class DiscoveryIn(BaseModel):
@@ -162,9 +175,19 @@ def _chunks(content, size=1200, overlap=150):
     return chunks
 
 
+def _provenance(row):
+    snapshot = row.get("snapshot_json")
+    if snapshot is None:
+        return None
+    digest = row["snapshot_sha256"]
+    if sha256(snapshot) != digest:
+        raise HTTPException(409, "Stored discovery provenance integrity check failed.")
+    return {**json.loads(snapshot), "snapshot_sha256": digest}
+
+
 def _source(c, source_id, tenant):
-    row = c.execute(text("SELECT s.*,u.username AS reviewed_by_username FROM dev_evidence_sources s "
-                         "LEFT JOIN dev_users u ON u.id=s.reviewed_by WHERE s.id=:id AND s.tenant=:t"),
+    row = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
+                         "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id WHERE s.id=:id AND s.tenant=:t"),
                     {"id": source_id, "t": tenant}).mappings().first()
     if not row:
         raise HTTPException(404, "Source not found.")
@@ -172,7 +195,8 @@ def _source(c, source_id, tenant):
 
 
 def _source_json(source, include_body=True):
-    result = {key: value for key, value in source.items() if key != "body"}
+    result = {key: value for key, value in source.items() if key not in {"body", "snapshot_json", "snapshot_sha256"}}
+    result["discovery_provenance"] = _provenance(source)
     if include_body:
         result["content"] = source["body"]
     result["permission_attested"] = bool(result["permission_attested"])
@@ -185,11 +209,13 @@ def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]
 
 
-def search_evidence(engine, tenant, query, top_k=12):
+def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_provenance=False):
     """Return approved-current lexical matches with provenance and resolvable IDs.
 
     score is the fraction of query tokens in the chunk/title, not semantic
-    similarity, clinical confidence, citation truth, or probability.
+    similarity, clinical confidence, citation truth, or probability. Registry
+    metadata is opt-in for clinician inspection, never implicitly sent into
+    patient/model evidence context by existing callers.
     """
     if not isinstance(query, str) or len(query) > 1000 or not 1 <= top_k <= 30:
         raise ValueError("Bounded string query and top_k in 1..30 required.")
@@ -199,10 +225,10 @@ def search_evidence(engine, tenant, query, top_k=12):
     match = " OR ".join('"' + token + '"' for token in tokens)
     with engine.connect() as c:
         rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
-                              "u.username AS reviewed_by_username,bm25(dev_evidence_fts) AS lexical_rank "
+                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,bm25(dev_evidence_fts) AS lexical_rank "
                               "FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
                               "JOIN dev_evidence_sources s ON s.id=ch.source_id "
-                              "LEFT JOIN dev_users u ON u.id=s.reviewed_by "
+                              "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
                               "WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
                               "ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
                          {"q": match, "t": tenant, "k": top_k}).mappings().all()
@@ -212,6 +238,7 @@ def search_evidence(engine, tenant, query, top_k=12):
         # Do not truncate document tokens when computing term coverage.
         words = set(re.findall(r"\b\w{2,64}\b", (row["title"] + " " + row["chunk_body"]).lower()))
         age = (datetime.now(timezone.utc).date() - date.fromisoformat(row["source_date"])).days if row["source_date"] else None
+        provenance = _provenance(row)
         results.append({
             "chunk_id": row["chunk_id"], "doc_id": f"local-source:{row['id']}", "title": row["title"],
             "tier": row["tier"], "source_type": row["source_type"], "org": row["org"],
@@ -224,6 +251,7 @@ def search_evidence(engine, tenant, query, top_k=12):
             "reviewed_by": row["reviewed_by_username"], "reviewed_at": row["reviewed_at"],
             "source_age_days": age, "freshness_status": "date_unknown" if age is None else "older_than_two_years" if age > 730 else "dated_within_two_years",
             "review_status": "clinician_reviewed_not_independently_verified",
+            **({"discovery_provenance": provenance} if include_discovery_provenance else {}),
             "citation_path": f"/api/dev/knowledge/citations/{row['chunk_id']}",
         })
     return results
@@ -238,6 +266,10 @@ def install_knowledge(app, ctx):
     # intentionally a bounded development connector, not a distributed scheduler.
     discovery_lock = threading.Lock()
     next_discovery = 0.0
+    receipts = DiscoveryReceipts()
+
+    def receipt_scope(request, user):
+        return (user["tenant"], user["id"], sha256(request.cookies.get(COOKIE_NAME, "")))
 
     def discovery_enabled():
         return (os.getenv("RAPHAEL_DEV_SYNTHETIC_ONLY") == "1"
@@ -293,26 +325,41 @@ def install_knowledge(app, ctx):
                 if not discovery_enabled():
                     raise HTTPException(503, "Public metadata discovery was disabled.")
                 ctx.audit(c, user, provider + "_bibliographic_discovery", "evidence_source")
-            return result
+            try:
+                return receipts.issue(result, provider, body.specialty, receipt_scope(request, user), body.limit)
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                raise HTTPException(503, "Public metadata provenance unavailable; no evidence was indexed.") from None
         finally:
             discovery_lock.release()
 
     @router.get("/sources")
     def sources(user=Depends(ctx.clinician)):
         with engine.begin() as c:
-            rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username FROM dev_evidence_sources s "
-                                  "LEFT JOIN dev_users u ON u.id=s.reviewed_by WHERE s.tenant=:t ORDER BY s.id DESC"),
+            rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
+                                  "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id WHERE s.tenant=:t ORDER BY s.id DESC"),
                              {"t": user["tenant"]}).mappings().all()
             ctx.audit(c, user, "list_evidence_sources", "evidence_source")
             return [_source_json(dict(row), include_body=False) for row in rows]
 
     @router.post("/sources")
-    def intake(body: SourceIn, user=Depends(ctx.clinician)):
-        values = body.model_dump(mode="json")
+    def intake(body: SourceIn, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
+        values = body.model_dump(mode="json", exclude={"discovery_receipt"})
         digest = hashlib.sha256(body.content.encode()).hexdigest()
-        version_digest = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            snapshot = None
+            if body.discovery_receipt is not None:
+                try:
+                    snapshot = receipts.resolve(body.discovery_receipt, receipt_scope(request, user), body.url)
+                except ValueError:
+                    raise HTTPException(409, "Discovery receipt expired, unavailable or mismatched; repeat discovery.") from None
+            # Preserve legacy manual-source hashes. A linked version binds the
+            # exact server-observed snapshot plus supplied excerpt and rights.
+            version_values = values if snapshot is None else {**values, "discovery_snapshot_sha256": sha256(snapshot)}
+            version_digest = hashlib.sha256(json.dumps(version_values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             existing = c.execute(text("SELECT id FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version_sha256=:h"),
                                  {"t": user["tenant"], "u": body.url, "h": version_digest}).scalar()
             if existing is not None:
@@ -328,6 +375,9 @@ def install_knowledge(app, ctx):
                                  ":source_date,:evidence_strength,'pending',:uid,:at)"),
                             dict(values, t=user["tenant"], v=version, h=digest, vh=version_digest, uid=user["id"], at=_now()))
             source_id = row.lastrowid
+            if snapshot is not None:
+                c.execute(text("INSERT INTO dev_evidence_discovery(source_id,snapshot_json,snapshot_sha256) VALUES (:s,:j,:h)"),
+                          {"s": source_id, "j": snapshot, "h": sha256(snapshot)})
             for ordinal, chunk in enumerate(_chunks(body.content)):
                 chunk_id = hashlib.sha256(f"{user['tenant']}|{body.url}|{version_digest}|{ordinal}|{chunk}".encode()).hexdigest()
                 c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
@@ -345,10 +395,24 @@ def install_knowledge(app, ctx):
             return result
 
     @router.post("/sources/{source_id}/approve")
-    def approve(source_id: int, user=Depends(ctx.clinician)):
+    def approve(source_id: int, request: Request, body: SourceReviewIn | None = None, user=Depends(ctx.clinician)):
+        from dev_account import session_active
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             current = _source(c, source_id, user["tenant"])
+            if current["status"] in {"revoked", "superseded"}:
+                raise HTTPException(409, "Revoked or superseded versions cannot be reapproved; submit a new version.")
+            if current["snapshot_json"] is not None:
+                _provenance(current)
+                if (body is None or body.version_sha256 != current["version_sha256"]
+                        or body.provenance_reviewed is not True):
+                    raise HTTPException(409, "Review the exact excerpt, permission and discovery snapshot first.")
+                newer = c.execute(text("SELECT 1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version>:v AND status IN ('approved','superseded','revoked') LIMIT 1"),
+                                  {"t": user["tenant"], "u": current["url"], "v": current["version"]}).scalar()
+                if newer:
+                    raise HTTPException(409, "A newer version has been reviewed or revoked; submit a new version.")
             c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT ch.chunk_id FROM dev_evidence_chunks ch "
                            "JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.url=:u)"),
                       {"t": user["tenant"], "u": current["url"]})
@@ -376,7 +440,7 @@ def install_knowledge(app, ctx):
     def search(body: SearchIn, user=Depends(ctx.clinician)):
         from medical_terms import expand_query
         normalization = expand_query(engine,user["tenant"],body.query) if body.use_terms else {"query":body.query,"status":"disabled","mappings":[]}
-        results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k)
+        results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k, include_discovery_provenance=True)
         with engine.begin() as c:
             ctx.audit(c, user, "search_evidence", "evidence_source")
         return {"results": results, "normalization": normalization, "retrieval_method": "sqlite_fts5_lexical",
@@ -386,14 +450,15 @@ def install_knowledge(app, ctx):
     def citation(chunk_id: str, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             row = c.execute(text("SELECT ch.*,s.url,s.title,s.version,s.content_sha256,s.version_sha256,s.reviewed_at,"
-                                 "s.license_declaration,u.username AS reviewed_by FROM dev_evidence_chunks ch "
-                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id JOIN dev_users u ON u.id=s.reviewed_by "
+                                 "s.license_declaration,u.username AS reviewed_by,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_chunks ch "
+                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
                                  "WHERE ch.chunk_id=:id AND s.tenant=:t AND s.status='approved'"),
                             {"id": chunk_id, "t": user["tenant"]}).mappings().first()
             if not row:
                 raise HTTPException(404, "Approved citation not found.")
             ctx.audit(c, user, "resolve_evidence_citation", "evidence_source", row["source_id"])
-            return dict(row, review_status="clinician_reviewed_not_independently_verified")
+            result = {key: value for key, value in row.items() if key not in {"snapshot_json", "snapshot_sha256"}}
+            return dict(result, discovery_provenance=_provenance(row), review_status="clinician_reviewed_not_independently_verified")
 
     @router.get("/status")
     def status(user=Depends(ctx.clinician)):

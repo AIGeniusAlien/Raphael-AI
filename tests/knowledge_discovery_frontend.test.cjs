@@ -218,11 +218,14 @@ for(const spec of [
   {provider:'clinvar',topic:'hbb',id:'123',url:'https://www.ncbi.nlm.nih.gov/clinvar/variation/123/',
     button:'Check this stored ClinVar variation',metadata:{accession_reported:'VCV000000123.2',review_status:'not_assessed'},
     label:'Accession reported: VCV000000123.2'},
+  {provider:'clinvar',topic:'hbb',id:'123',url:'https://www.ncbi.nlm.nih.gov/clinvar/variation/123/',
+    button:'Check this stored ClinVar variation',metadata:{accession_reported:'VCV000000123',review_status:'not_assessed',vcv_accession_version_reported:'VCV000000123.2'},
+    label:'VCV version from EFetch: VCV000000123.2',enriched:true},
   {provider:'clinicaltrials',topic:'gene_therapy',id:'NCT00000001',url:'https://clinicaltrials.gov/study/NCT00000001',
     button:'Check this stored NCT identifier',metadata:{overall_status_reported:'UNKNOWN',last_update_post_date_reported:null,has_results_reported:null},
     label:'Results reported: Unknown'}
 ]){
-  test('exact '+spec.provider+' control uses only local version, refuses intake and requires separate comparison',async()=>{
+  test('exact '+spec.provider+(spec.enriched?' enriched':'')+' control uses only local version, refuses intake and requires separate comparison',async()=>{
     const linked={id:23,version:1,version_sha256:'d'.repeat(64),status:'approved',title:'Synthetic source',
       url:spec.url,org:'Synthetic',source_type:'fixture',tier:'D',content:'Violet fixture',content_sha256:'e'.repeat(64),
       license_declaration:'Synthetic permission',verification_notice:'No independent verification.',
@@ -244,7 +247,7 @@ for(const spec of [
         }
         assert.equal(path,'/api/dev/knowledge/sources/23/observations');
         assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
-        return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+        return {status:200,data:{status:'revoked',identity_alias_withdrawals:spec.enriched?2:0,observation:{outcome:'metadata_changed_quarantined'}}};
       },[linked]);
       await turn();
       const read=descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review');
@@ -265,11 +268,13 @@ for(const spec of [
       malformed=false;button.listeners.click();await turn();
       compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
       const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
+      if(spec.enriched)assert.ok(texts(block).some(text=>text.includes('withdraws approved aliases of the same recognized variation')));
       const confirmation=block.children.find(el=>el.tag==='label').children[0];
       compare.listeners.click();await turn();assert.equal(posts(),3);
       confirmation.checked=true;confirmation.listeners.change();
       compare.listeners.click();await turn();assert.equal(posts(),4);
       assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
+      if(spec.enriched)assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
     }
   });
 }
@@ -463,4 +468,51 @@ test('recognized PubMed alias detail shows canonical hold without changing origi
   assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
   assert.equal(descendant(detail,el=>el.textContent==='Record independent-account review'),undefined);
   assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+});
+
+test('ClinVar alias pending detail exposes canonical requirement and does not offer approval',async()=>{
+  const canonical='https://www.ncbi.nlm.nih.gov/clinvar/variation/123/';
+  const alias={...concernSource,id:38,status:'pending',url:'https://ncbi.nlm.nih.gov/clinvar/variation/VCV000000123.2/'};
+  const c=controller(false,(path)=>{
+    assert.equal(path,'/api/dev/knowledge/sources/38');
+    return {status:200,data:{...alias,clinvar_version_requirement:{
+      canonical_clinvar_url:canonical,requires_version_provenance:true,
+      minimum_metadata_observed_at:'2026-12-31T01:00:00Z',approval_blocked:true}}};
+  },[alias]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===alias.url));
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===canonical));
+  assert.ok(texts(detail).some(text=>text.includes('Ordinary approval is blocked')));
+  assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+});
+
+test('explicit enriched ClinVar approval discloses withdrawal and posts exact review binding',async()=>{
+  const canonical='https://www.ncbi.nlm.nih.gov/clinvar/variation/123/';
+  const linked={...concernSource,id:39,status:'pending',url:canonical,discovery_provenance:{
+    provider:'clinvar',topic:'hbb',retrieved_at:'2026-12-31T00:00:00Z',snapshot_sha256:'f'.repeat(64),
+    query:'fixed synthetic topic',record:{id:'123',metadata_sha256:'b'.repeat(64),vcv_accession_version_reported:'VCV000000123.2'}}};
+  let approved=false;
+  const c=controller(false,(path,options)=>{
+    if(path.endsWith('/observations'))return {status:200,data:{count:0,observations:[]}};
+    if(path.endsWith('/approve')){
+      assert.deepEqual(JSON.parse(options.body),{version_sha256:linked.version_sha256,provenance_reviewed:true});
+      approved=true;
+      return {status:200,data:{...linked,status:'approved',identity_alias_withdrawals:2}};
+    }
+    assert.equal(path,'/api/dev/knowledge/sources/39');
+    return {status:200,data:{...linked,status:approved?'approved':'pending'}};
+  },[linked]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  assert.ok(texts(detail).some(text=>text.includes('withdraws approved manual aliases')));
+  const button=descendant(detail,el=>el.textContent==='Approve this version for local retrieval');
+  const checkbox=descendant(detail,el=>el.tag==='input'&&el.type==='checkbox');
+  button.listeners.click();await turn();assert.equal(approved,false);
+  checkbox.checked=true;checkbox.listeners.change();button.listeners.click();await turn();
+  assert.equal(approved,true);
+  assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
 });

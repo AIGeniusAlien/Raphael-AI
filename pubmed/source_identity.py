@@ -1,4 +1,4 @@
-"""Conservative, offline identity matching for direct PubMed citation URLs.
+"""Conservative, offline identity matching for direct registry record URLs.
 
 This is a hold policy, not URL rewriting, redirect resolution or a claim that
 arbitrary publisher, DOI, PMC or search links identify the same publication.
@@ -37,14 +37,8 @@ def _normalized_path(path):
     return "/" + "/".join(parts)
 
 
-def pubmed_record_identity(url):
-    """Return canonical numeric-record URL, or None if identity is not known.
-
-    Direct one-record paths on the explicit NCBI allowlist establish the
-    identity. Query and fragment do not select the direct record. A bounded
-    leading-zero representation of the same positive integer is conservative
-    for quarantine; no external lookup is made. Original URL is never changed.
-    """
+def _direct_https_path(url):
+    """Return a validated host and normalized direct path, without network IO."""
     if (not isinstance(url, str) or not 0 < len(url) <= 2048
             or any(ord(char) <= 32 or ord(char) == 127 for char in url)):
         return None
@@ -60,7 +54,19 @@ def pubmed_record_identity(url):
             return None
     except ValueError:
         return None
-    path = _normalized_path(parsed.path)
+    return host, _normalized_path(parsed.path)
+
+
+def pubmed_record_identity(url):
+    """Return canonical numeric-record URL, or None if identity is not known.
+
+    Query and fragment do not select the direct record. A bounded leading-zero
+    representation is conservative for quarantine. Original URL is unchanged.
+    """
+    parts = _direct_https_path(url)
+    if parts is None:
+        return None
+    host, path = parts
     if host == _DIRECT_HOST:
         match = re.fullmatch(r"/([0-9]{1,12})", path)
     elif host in _LEGACY_HOSTS:
@@ -73,3 +79,25 @@ def pubmed_record_identity(url):
     if not identifier:
         return None
     return candidate_url("pubmed", identifier)
+
+
+
+def clinvar_record_identity(url):
+    """Group direct Variation ID / VCV paths for provenance policy only.
+
+    NCBI documents /clinvar/variation/{VariationID or VCV accession}/.
+    A bounded explicit accession version identifies the same record family;
+    it does NOT establish which release the supplied excerpt describes.
+    No RCV, SCV, allele ID, HGVS, search, or arbitrary redirect is inferred.
+    """
+    parts = _direct_https_path(url)
+    if parts is None:
+        return None
+    host, path = parts
+    if host not in _LEGACY_HOSTS:
+        return None
+    match = re.fullmatch(r"/clinvar/variation/(?:([0-9]{1,12})|VCV([0-9]{9})(?:\.[1-9][0-9]{0,8})?)", path)
+    if match is None:
+        return None
+    identifier = (match.group(1) or match.group(2)).lstrip("0")
+    return candidate_url("clinvar", identifier) if identifier else None

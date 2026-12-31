@@ -9,16 +9,20 @@ NCBI_TOOL = os.getenv("NCBI_TOOL", "RaphaelAI").strip()
 EUTILS = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils"
 
 
-async def _get_json(path,params):
+async def _get_bytes(path,params,*,transport=None):
     # Fixed authorized origin,no redirects,retries or unlimited response buffering.
-    async with httpx.AsyncClient(timeout=30,follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=30,follow_redirects=False,**({"transport":transport} if transport is not None else {})) as client:
         async with client.stream('GET',EUTILS+'/'+path,params=params) as response:
             response.raise_for_status()
             body=bytearray()
             async for part in response.aiter_bytes():
                 body.extend(part)
                 if len(body)>2_000_000:raise ValueError('NCBI response exceeds bounded metadata limit.')
-    result=json.loads(body)
+    return bytes(body)
+
+
+async def _get_json(path,params):
+    result=json.loads(await _get_bytes(path,params))
     if not isinstance(result,dict):raise ValueError('NCBI metadata object required.')
     return result
 
@@ -79,3 +83,12 @@ async def esummary_pubmed(ids: list[str]) -> dict:
 
 async def esummary_clinvar(ids: list[str]) -> dict:
     return await _esummary("clinvar", ids)
+
+
+async def efetch_pubmed_xml(identifier: str, *, transport=None) -> bytes:
+    """Fetch one fixed public citation; consumers must retain only needed metadata."""
+    from pubmed.provenance import candidate_url
+    candidate_url("pubmed", identifier)
+    return await _get_bytes("efetch.fcgi", _params({
+        "db": "pubmed", "id": identifier, "retmode": "xml",
+    }), transport=transport)

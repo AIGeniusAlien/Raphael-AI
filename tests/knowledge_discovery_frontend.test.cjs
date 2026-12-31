@@ -273,3 +273,60 @@ for(const spec of [
     }
   });
 }
+
+test('linked PubMed notice check is separate, exact, observation-only and renders canonical related PMID',async()=>{
+  const url='https://pubmed.ncbi.nlm.nih.gov/123/';
+  const linked={id:23,version:1,version_sha256:'d'.repeat(64),status:'approved',title:'Synthetic PubMed source',
+    url,org:'Synthetic',source_type:'fixture',tier:'D',content:'Violet fixture',content_sha256:'e'.repeat(64),
+    license_declaration:'Synthetic permission',verification_notice:'No independent verification.',
+    discovery_provenance:{provider:'pubmed',topic:'cardiology',retrieved_at:'2026-01-01T00:00:00Z',snapshot_sha256:'f'.repeat(64),
+      query:'fixed topic',record:{id:'123',metadata_sha256:'b'.repeat(64)}}};
+  const exact={provider:'pubmed',specialty:'cardiology',observation_only:true,indexed:false,clinical_evidence:false,
+    notice:'Reported relationships only; no clearance.',retrieved_at:'2026-12-31T00:00:00Z',
+    records:[{id:'123',url,title:'Synthetic metadata',status:'unreviewed_bibliographic_candidate',
+      publication_types_reported:['Review'],linked_publication_notices_reported:[
+        {relation:'RetractionIn',pmid:'456',url:'https://pubmed.ncbi.nlm.nih.gov/456/'},
+        {relation:'ExpressionOfConcernIn',pmid:null,url:null}],
+      metadata_sha256:'c'.repeat(64),discovery_receipt:'a'.repeat(43)}]};
+  const descendant=(node,predicate)=>predicate(node)?node:(node.children||[]).map(child=>descendant(child,predicate)).find(Boolean);
+  for(const enabled of [false,true]){
+    let invalid=false;
+    const c=controller(enabled,(path,options)=>{
+      if(path==='/api/dev/knowledge/sources/23')return {status:200,data:linked};
+      if(path==='/api/dev/knowledge/sources/23/observations'&&options.method!=='POST')return {status:200,data:{count:0,observations:[]}};
+      if(path==='/api/dev/knowledge/sources/23/pubmed-notices-check'){
+        assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64)});
+        return {status:200,data:invalid?{...exact,records:[{...exact.records[0],linked_publication_notices_reported:[
+          {relation:'RetractionIn',pmid:'456',url:'https://example.invalid/'}]}]}:exact};
+      }
+      assert.equal(path,'/api/dev/knowledge/sources/23/observations');
+      assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
+      return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+    },[linked]);
+    await turn();
+    descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review').listeners.click();await turn();
+    const detail=c.elements.get('source-detail'),check=descendant(detail,el=>el.textContent==='Check linked publication notices');
+    assert.ok(descendant(detail,el=>el.textContent==='Check this stored PMID'));
+    assert.ok(check);assert.equal(check.disabled,!enabled);
+    const posts=()=>c.calls.filter(call=>call.options.method==='POST').length;
+    check.listeners.click();await turn();
+    if(!enabled){assert.equal(posts(),0);continue;}
+    assert.equal(posts(),1);
+    assert.ok(texts(detail).some(v=>v.includes('NLM relation: RetractionIn')));
+    assert.ok(texts(detail).includes('Related PMID not supplied.'));
+    assert.equal(descendant(detail,el=>el.textContent==='Open related PMID 456').href,'https://pubmed.ncbi.nlm.nih.gov/456/');
+    assert.equal(descendant(detail,el=>el.textContent==='Bind metadata to authorized excerpt'),undefined);
+    invalid=true;check.listeners.click();await turn();
+    assert.match(c.elements.get('status').textContent,/Unexpected linked notice metadata/);
+    assert.equal(descendant(detail,el=>el.textContent==='Record metadata comparison'),undefined);
+    invalid=false;check.listeners.click();await turn();
+    const compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
+    assert.equal(compare.disabled,true);
+    compare.listeners.click();await turn();assert.equal(posts(),3);
+    const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
+    const confirmation=block.children.find(el=>el.tag==='label').children[0];
+    confirmation.checked=true;confirmation.listeners.change();compare.listeners.click();await turn();
+    assert.equal(posts(),4);
+    assert.match(c.elements.get('status').textContent,/safety concerns block ordinary reapproval/);
+  }
+});

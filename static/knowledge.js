@@ -135,9 +135,14 @@
         details.appendChild(element('pre',JSON.stringify(observation.snapshot.record,null,2)));
         trail.appendChild(details);
       }
+      if(source.discovery_provenance.provider==='pubmed'&&history.observations.some(observation=>
+        observation.outcome==='metadata_changed_quarantined'&&(observation.snapshot.record.linked_publication_notices_reported?.length||observation.snapshot.record.publication_type_concerns_reported?.length)))
+        trail.appendChild(element('p','Recorded PubMed safety concern: ordinary replacement approval is blocked pending independent resolution. No clearance workflow is available.','warning'));
       holder.appendChild(trail);
-      if(source.status==='approved' && ['pubmed','clinvar','clinicaltrials'].includes(source.discovery_provenance.provider))
+      if(source.status==='approved' && ['pubmed','clinvar','clinicaltrials'].includes(source.discovery_provenance.provider)){
         exactSourceControl(holder,source,expected,session);
+        if(source.discovery_provenance.provider==='pubmed')exactSourceControl(holder,source,expected,session,true);
+      }
     }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
@@ -289,13 +294,14 @@
     if(!linked)return;
     const oldHash=linked.discovery_provenance.record.metadata_sha256;
     const changed=oldHash!==item.metadata_sha256;
+    const safetyConcern=provider==='pubmed'&&!!(item.linked_publication_notices_reported?.length||item.publication_type_concerns_reported?.length);
     const block=element('section');
     block.appendChild(element('h4','Compare with approved source version '+linked.version));
     block.appendChild(element('p',(changed?'Metadata fingerprint changed.':'Metadata fingerprint matches.')+
       ' This is not a content, rights, clinical currency or retraction finding.'));
     block.appendChild(element('p','Stored metadata SHA-256: '+oldHash,'meta'));
     const label=element('label',undefined,'checkbox'),check=element('input');check.type='checkbox';
-    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval; a new reviewed excerpt is required.'));
+    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern blocks ordinary reapproval pending independent resolution.':'A new reviewed excerpt is required.')));
     block.appendChild(label);
     const button=element('button','Record metadata comparison');button.type='button';button.disabled=true;
     let busy=false,recorded=false;
@@ -310,11 +316,11 @@
         if(generation!==expected)return;
         recorded=true;
         if(result.status!=='approved'){$('results').replaceChildren();$('citation').replaceChildren();}
-        if(detailGeneration===null||sourceGeneration===detailGeneration)$('source-detail').replaceChildren();
+        if(detailGeneration===null||sourceGeneration===detailGeneration){sourceGeneration++;$('source-detail').replaceChildren();}
         await loadSources();
         if(generation!==expected)return;
         status(result.observation.outcome==='metadata_changed_quarantined'
-          ? 'Changed metadata recorded; approved version revoked from active retrieval. Submit and review a new authorized excerpt.'
+          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval pending independent resolution.':'Submit and review a new authorized excerpt.')
           : result.status!=='approved'
             ? 'Metadata comparison already recorded; this source is no longer approved for active retrieval.'
             : 'Metadata comparison recorded. Matching metadata does not establish content currency or clinical validity.');
@@ -322,9 +328,9 @@
     }));
     block.appendChild(button);row.appendChild(block);
   }
-  function exactSourceControl(holder,source,detailGeneration,session) {
+  function exactSourceControl(holder,source,detailGeneration,session,linkedNotices=false) {
     const provider=source.discovery_provenance.provider;
-    const config={
+    const config=linkedNotices?['Exact PubMed linked-notice check','Check linked publication notices','Inspect NLM-reported citation relationships for this stored PMID. Missing notices do not establish clearance. Recording a changed positive safety observation holds the source from ordinary reapproval.','pubmed-notices-check']:{
       pubmed:['Exact PubMed publication-type check','Check this stored PMID','Check the stored PMID, even if it no longer appears in topic discovery. The lookup reveals metadata only; a missing notice does not establish source currency.','pubmed-check'],
       clinvar:['Exact ClinVar variation check','Check this stored ClinVar variation','Check the stored variation identifier. Reported accession metadata is not a classification, source withdrawal or patient-specific interpretation.','registry-check'],
       clinicaltrials:['Exact ClinicalTrials.gov study check','Check this stored NCT identifier','Check the stored study identifier. Reported status and results availability are not proof of safety, efficacy, approval or eligibility. An unavailable study does not establish withdrawal.','registry-check'],
@@ -347,6 +353,11 @@
             ||data.records?.length!==1||item?.id!==source.discovery_provenance.record.id||item.url!==source.url
             ||typeof item.discovery_receipt!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(item.discovery_receipt))
           throw new Error('Unexpected exact metadata response; no observation displayed.');
+        const links=item.linked_publication_notices_reported;
+        if(linkedNotices&&links!==undefined&&(!Array.isArray(links)||links.length>30||links.some(link=>
+          !link||typeof link.relation!=='string'||(link.pmid===null?link.url!==null:
+            typeof link.pmid!=='string'||!/^[1-9][0-9]{0,11}$/.test(link.pmid)||link.pmid===item.id||link.url!=='https://pubmed.ncbi.nlm.nih.gov/'+link.pmid+'/'))))
+          throw new Error('Unexpected linked notice metadata; no observation displayed.');
         output.appendChild(element('p',data.notice+' Retrieved '+data.retrieved_at+'.'));
         output.appendChild(element('h4',item.title));
         output.appendChild(sourceLink(item.url));
@@ -354,6 +365,18 @@
           output.appendChild(element('p','Reported publication types: '+item.publication_types_reported.join(', ')));
           if(item.status==='excluded_publication_type_concern')
             output.appendChild(element('p','Publication-type concern reported by PubMed: '+item.publication_type_concerns_reported.join(', ')+'. Review the original record; no automated clinical determination.','warning'));
+        }
+        if(linkedNotices){
+          if(!links?.length)output.appendChild(element('p','No selected citation relationships were reported in this response. This does not establish clearance.'));
+          else{
+            output.appendChild(element('p','Source-reported linked notices or corrections — review required. Not a clinical determination.','warning'));
+            for(const link of links){
+              const row=element('p','NLM relation: '+link.relation+' · ');
+              if(link.pmid===null)row.append(document.createTextNode('Related PMID not supplied.'));
+              else{const a=sourceLink(link.url);a.textContent='Open related PMID '+link.pmid;row.append(a);}
+              output.appendChild(row);
+            }
+          }
         }
         if(provider==='clinvar')output.appendChild(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+' · Original record and classification review required.'));
         if(provider==='clinicaltrials')output.appendChild(element('p','Registry-reported status: '+item.overall_status_reported+' · Last update: '+(item.last_update_post_date_reported||'Unavailable')+' · Results reported: '+(typeof item.has_results_reported!=='boolean'?'Unknown':item.has_results_reported?'Yes':'No')));

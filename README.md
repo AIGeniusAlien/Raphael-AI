@@ -20,6 +20,8 @@ python -m dev_verify --all --require-browser --output <private-synthetic-results
 
 `--require-browser` requires working Chromium/Playwright. GitHub native iOS simulator checks and dependency advisory audit remain separate CI evidence. See [controlled synthetic preview handoff](docs/CONTROLLED_SYNTHETIC_PREVIEW_HANDOFF.md) for the source-scoped release preflight and human signoff gates.
 
+For a scripted clinician and patient demonstration, use the [synthetic demo runbook](docs/INVESTOR_DEMO_RUNBOOK.md).
+
 **Launch tracks are not interchangeable:** The local clinician/patient development app demonstrates broader synthetic workflows. `consumer_candidate` is a more restricted *patient records/account preview* only. Neither is a clinical deployment or approved unrestricted public release.
 
 ---

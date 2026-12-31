@@ -74,3 +74,24 @@ test('expired or forbidden clinician stream hides chart and stops voice before r
   assert.equal(h.state.busy,false);
  }
 });
+
+test('a refused or unreachable provider never leaves a placeholder that looks like a draft',async()=>{
+ const refused=harness(),pending=refused.send('Original synthetic request');
+ refused.resolve({ok:false,status:503,async json(){return {detail:'Synthetic provider not configured'};}});
+ await assert.rejects(pending,/Synthetic provider not configured/);
+ const answer=refused.outputs.find(item=>item.role!=='user');
+ assert.equal(answer.textContent,'No response was generated.');
+ assert.equal(refused.elements.prompt.value,'Original synthetic request');
+
+ const dropped=harness(),failed=dropped.send('Original synthetic request');
+ dropped.resolve(Promise.reject(new Error('Synthetic network failure')));
+ await assert.rejects(failed,/Synthetic network failure/);
+ assert.equal(dropped.outputs.find(item=>item.role!=='user').textContent,'No response was generated.');
+});
+test('text that already streamed is kept when the connection then fails',async()=>{
+ const h=harness(),pending=h.send('Original synthetic request');let reads=0;
+ const frame=new TextEncoder().encode('event: delta\ndata: '+JSON.stringify({text:'Partial synthetic text'})+'\n\n');
+ h.resolve({ok:true,body:{getReader(){return {async read(){if(reads++)throw new Error('Synthetic stream failure');return {done:false,value:frame};}};}}});
+ await assert.rejects(pending,/Synthetic stream failure/);
+ assert.equal(h.outputs.find(item=>item.role!=='user').textContent,'Partial synthetic text');
+});

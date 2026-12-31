@@ -1,3 +1,7 @@
+# Prepared configuration only. Nothing is deployed by this file and autoDeploy is
+# off. Hosting, its cost and the public hostname are owner decisions.
+# A persistent disk needs a paid instance; without one every redeploy erases the
+# synthetic accounts and records.
 services:
   - type: web
     name: raphael-ai
@@ -7,6 +11,10 @@ services:
     startCommand: "bash run_staging.sh"
     autoDeploy: false
     healthCheckPath: /readyz
+    disk:
+      name: raphael-synthetic
+      mountPath: /var/data
+      sizeGB: 1
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.14"
@@ -14,7 +22,20 @@ services:
         value: "1"
       - key: RAPHAEL_DEV_SYNTHETIC_ONLY
         value: "1"
+      - key: RAPHAEL_RELEASE_SCOPE
+        value: "consumer_candidate"
       - key: RAPHAEL_BIND_HOST
         value: "0.0.0.0"
       - key: DATABASE_URL
+        value: "sqlite:////var/data/raphael/synthetic.db"
+      - key: RAPHAEL_RELEASE_PAUSE_FILE
+        value: "/var/data/raphael-control/paused"
+      - key: RAPHAEL_DATABASE_ENCRYPTED
+        value: "1"
+      # Entered privately in the host's dashboard; never in source.
+      - key: RAPHAEL_PUBLIC_ORIGIN
+        sync: false
+      - key: RAPHAEL_DATABASE_ENCRYPTION_KEY
+        sync: false
+      - key: RAPHAEL_MFA_ENCRYPTION_KEY
         sync: false

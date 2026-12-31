@@ -4,7 +4,8 @@ Catalog-only terms prevent patient queries leaving the synthetic workspace.
 Results are review candidates, never evidence chunks, clinical recommendations,
 or proof of license or specialty competence.
 """
-from pubmed.client import esearch_pubmed, esummary_pubmed
+from pubmed.client import esearch_pubmed, esummary_pubmed, efetch_pubmed_xml
+from pubmed.linked_notices import linked_notices
 from pubmed.specialty_catalog import SPECIALTIES
 from pubmed.research_registries import fingerprint, envelope
 from pubmed.provenance import candidate_url, publication_type_concerns
@@ -89,3 +90,20 @@ async def recheck_pubmed(identifier, specialty):
     record = publication_record(identifier, result.get(identifier))
     return envelope("pubmed", specialty, SPECIALTIES[specialty][0],
                     "PubMed ESummary exact PMID " + identifier, [record], [], EXACT_NOTICE)
+
+
+async def recheck_pubmed_notices(identifier, specialty):
+    """Explicit relation-aware observation, distinct from summary-only checking."""
+    result = await recheck_pubmed(identifier, specialty)
+    links = linked_notices(await efetch_pubmed_xml(identifier), identifier)
+    record = result["records"][0]
+    if links:
+        # Keep the prior fingerprint for an otherwise unchanged record when
+        # no positive links are reported. Never interpret absence as clearance.
+        record = fingerprint({**{k:v for k,v in record.items() if k != "metadata_sha256"},
+                              "linked_publication_notices_reported": links})
+    return envelope("pubmed", specialty, SPECIALTIES[specialty][0],
+                    "PubMed exact PMID ESummary and EFetch citation relations " + identifier,
+                    [record], [], "Source-reported citation relationships only; inspect linked originals. "
+                    "No reported relation does not establish absence of a notice, clearance or clinical currency. "
+                    "Observation only; no article/abstract content retained or indexed.")

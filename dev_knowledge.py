@@ -23,7 +23,7 @@ from sqlalchemy import text
 
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
-from pubmed.provenance import DiscoveryReceipts, sha256
+from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 
 SCHEMA = """
@@ -443,7 +443,13 @@ def install_knowledge(app, ctx):
     async def registry_check(source_id: int, body: SourceVersionCheckIn, request: Request, user=Depends(ctx.clinician)):
         return await exact_source_check(source_id, body, request, user, {"clinvar", "clinicaltrials"})
 
-    async def exact_source_check(source_id, body, request, user, allowed):
+    @router.post("/sources/{source_id}/pubmed-notices-check")
+    async def pubmed_notices_check(source_id: int, body: SourceVersionCheckIn, request: Request, user=Depends(ctx.clinician)):
+        from pubmed.discovery import recheck_pubmed_notices
+        return await exact_source_check(source_id, body, request, user, {"pubmed"},
+                                        lookup_override=recheck_pubmed_notices)
+
+    async def exact_source_check(source_id, body, request, user, allowed, *, lookup_override=None):
         nonlocal next_discovery
         from dev_account import session_active
         from pubmed.discovery import recheck_pubmed
@@ -465,7 +471,7 @@ def install_knowledge(app, ctx):
                 provider, identifier, topic, url = exact_source_identity(c, source_id, body.version_sha256, user, allowed)
             try:
                 async with asyncio.timeout(35):
-                    result = await lookups[provider](identifier, topic)
+                    result = await (lookup_override or lookups[provider])(identifier, topic)
                 records = result.get("records")
                 if (not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict)
                         or records[0].get("id") != identifier or records[0].get("url") != url):
@@ -481,7 +487,7 @@ def install_knowledge(app, ctx):
                     raise HTTPException(503, "Public metadata discovery was disabled.")
                 if exact_source_identity(c, source_id, body.version_sha256, user, allowed) != (provider, identifier, topic, url):
                     raise HTTPException(409, "Source identity changed; repeat the check.")
-                ctx.audit(c, user, provider + "_exact_metadata_check", "evidence_source", source_id)
+                ctx.audit(c, user, "pubmed_exact_notice_check" if lookup_override else provider + "_exact_metadata_check", "evidence_source", source_id)
             try:
                 return receipts.issue(result, provider, topic, receipt_scope(request, user), 1,
                                       observation_binding=(source_id, body.version_sha256))
@@ -582,6 +588,19 @@ def install_knowledge(app, ctx):
                                          "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
                                     {"t": user["tenant"], "u": current["url"]}).mappings().first()
             if quarantined:
+                # A fresh summary or manual excerpt cannot clear an explicitly
+                # recorded positive PubMed safety concern. Search all quarantines
+                # for this exact tenant/canonical URL, including older versions.
+                # No clearance workflow is implemented in this synthetic release.
+                if current["url"].startswith("https://pubmed.ncbi.nlm.nih.gov/"):
+                    prior = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
+                                           "JOIN dev_evidence_sources s ON s.id=o.source_id "
+                                           "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined'"),
+                                      {"t": user["tenant"], "u": current["url"]}).mappings()
+                    for row in prior:
+                        safety = _observation_json(row)["snapshot"]
+                        if safety["provider"] == "pubmed" and publication_safety_concern(safety["record"]):
+                            raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
                 latest = _observation_json(quarantined)["snapshot"]
                 if provenance is None:
                     raise HTTPException(409, "A recorded metadata change requires a new discovery-linked source version.")

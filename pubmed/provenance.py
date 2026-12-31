@@ -50,6 +50,16 @@ def publication_type_concerns(values):
             and "".join(c for c in value.casefold() if c.isalnum()) in PUBMED_CONCERN_TYPES]
 
 
+def publication_safety_concern(record):
+    """Positive source-reported concern is not cleared by absent later metadata."""
+    return isinstance(record, dict) and bool(
+        publication_type_concerns(record.get("publication_types_reported"))
+        or record.get("publication_type_concerns_reported")
+        or record.get("status") == "excluded_publication_type_concern"
+        or record.get("linked_publication_notices_reported")
+    )
+
+
 class DiscoveryReceipts:
     """Bounded, process-local cache of normalized server discovery snapshots."""
     def __init__(self, *, capacity=128, ttl=900, clock=time.monotonic):
@@ -94,8 +104,7 @@ class DiscoveryReceipts:
                     or digest != sha256(canonical_json(metadata))):
                 raise ValueError("Invalid metadata identity or fingerprint.")
             if provider == "pubmed" and observation_binding is None and (
-                    publication_type_concerns(metadata.get("publication_types_reported"))
-                    or metadata.get("status") == "excluded_publication_type_concern"):
+                    publication_safety_concern(metadata)):
                 raise ValueError("Concern metadata requires an observation-only receipt.")
             seen.add(identifier)
             snapshot = canonical_json({"schema": "raphael-discovery-provenance-v1",

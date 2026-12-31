@@ -301,7 +301,7 @@ test('linked PubMed notice check is separate, exact, observation-only and render
       }
       assert.equal(path,'/api/dev/knowledge/sources/23/observations');
       assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
-      return {status:200,data:{status:'revoked',observation:{outcome:'metadata_changed_quarantined'}}};
+      return {status:200,data:{status:'revoked',identity_alias_withdrawals:2,observation:{outcome:'metadata_changed_quarantined'}}};
     },[linked]);
     await turn();
     descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review').listeners.click();await turn();
@@ -324,10 +324,12 @@ test('linked PubMed notice check is separate, exact, observation-only and render
     assert.equal(compare.disabled,true);
     compare.listeners.click();await turn();assert.equal(posts(),3);
     const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
+    assert.ok(texts(block).some(text=>text.includes('same PMID at recognized PubMed URLs')));
     const confirmation=block.children.find(el=>el.tag==='label').children[0];
     confirmation.checked=true;confirmation.listeners.change();compare.listeners.click();await turn();
     assert.equal(posts(),4);
     assert.match(c.elements.get('status').textContent,/safety concerns block ordinary reapproval/);
+    assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
   }
 });
 
@@ -441,4 +443,24 @@ test('separate clinician review binds both hashes and disposition, never clearan
   assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
   submit.listeners.click();await turn();
   assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+});
+
+
+test('recognized PubMed alias detail shows canonical hold without changing original link or enabling approval',async()=>{
+  const alias={...concernSource,id:33,version:1,status:'pending',url:'https://www.ncbi.nlm.nih.gov/pubmed/123?report=abstract'};
+  const held=withHold(alias,concern);
+  held.safety_hold.canonical_pubmed_url=concernSource.url;
+  const c=controller(false,(path)=>{
+    assert.equal(path,'/api/dev/knowledge/sources/33');
+    return {status:200,data:held};
+  },[alias]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===alias.url));
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===concernSource.url));
+  assert.ok(texts(detail).some(text=>text.includes('recognized PubMed URLs and versions')));
+  assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
+  assert.equal(descendant(detail,el=>el.textContent==='Record independent-account review'),undefined);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
 });

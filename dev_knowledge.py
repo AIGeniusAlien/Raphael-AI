@@ -23,7 +23,8 @@ from sqlalchemy import text
 
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
-from pubmed.provenance import DiscoveryReceipts, sha256
+from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
+from pubmed.source_identity import pubmed_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
@@ -101,9 +102,11 @@ CREATE INDEX IF NOT EXISTS dev_evidence_chunks_source ON dev_evidence_chunks(sou
 def init_knowledge_schema(engine):
     _require_synthetic(engine)
     with engine.begin() as c:
+        c.exec_driver_sql("BEGIN IMMEDIATE")
         execute_sqlite_script(c, SCHEMA)
         from medical_terms import init_terms
         init_terms(c)
+        _reconcile_pubmed_alias_holds(c)
 
 
 def _now():
@@ -371,8 +374,9 @@ def _observation_json(row):
 
 
 def _pubmed_concerns(c, tenant, url):
-    """Find positive quarantines across the exact URL's version history."""
-    if not url.startswith("https://pubmed.ncbi.nlm.nih.gov/"):
+    """Find positive quarantines by recognized PMID, preserving exact lineage."""
+    url = pubmed_record_identity(url)
+    if url is None:
         return []
     rows = c.execute(text(
         "SELECT o.*,r.username AS recorded_by_username,r.tenant AS recorder_tenant,s.version AS source_version,"
@@ -404,6 +408,57 @@ def _pubmed_concerns(c, tenant, url):
         except (KeyError, TypeError, ValueError):
             raise HTTPException(409, "Stored concern lineage requires integrity review.") from None
     return concerns
+
+
+def _withdraw_pubmed_aliases(c, tenant, canonical_url, *, actor_id=None, reconciled=False):
+    """Withdraw already approved versions of the exact recognized citation.
+
+    The triggering source has already been revoked. Do not change URLs, hashes,
+    observations, historical review dates or any pending/superseded versions.
+    """
+    if canonical_url is None or pubmed_record_identity(canonical_url) != canonical_url:
+        raise ValueError("Canonical PubMed identity required.")
+    rows = c.execute(text(
+        "SELECT id,url FROM dev_evidence_sources WHERE tenant=:t AND status='approved'"),
+        {"t": tenant}).mappings().all()
+    count = 0
+    for row in rows:
+        if pubmed_record_identity(row["url"]) != canonical_url:
+            continue
+        _withdraw_source(c, row["id"])
+        c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+                       "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
+                  {"t": tenant, "a": actor_id, "e": "pubmed_identity_hold_reconciled" if reconciled
+                   else "pubmed_identity_hold_withdrawal", "id": row["id"], "at": _now()})
+        count += 1
+    return count
+
+
+def _reconcile_pubmed_alias_holds(c):
+    """Apply already recorded positive holds to pre-existing approved aliases.
+
+    Called only by the synthetic schema initializer in one immediate
+    transaction. A corrupt relevant quarantine aborts reconciliation instead
+    of treating the alias as safe. No new observation or human review is made.
+    """
+    approved_keys = {(row["tenant"], pubmed_record_identity(row["url"]))
+                     for row in c.execute(text("SELECT tenant,url FROM dev_evidence_sources "
+                                               "WHERE status='approved'")).mappings()}
+    if not any(identity is not None for _, identity in approved_keys):
+        return
+    quarantined = c.execute(text(
+        "SELECT DISTINCT s.tenant,s.url FROM dev_evidence_sources s "
+        "JOIN dev_evidence_observations o ON o.source_id=s.id "
+        "WHERE o.outcome='metadata_changed_quarantined'")).mappings().all()
+    # All linked PubMed observations derive the canonical URL from server
+    # provenance; unsupported URLs never create a cross-source identity.
+    for row in quarantined:
+        identity = pubmed_record_identity(row["url"])
+        if identity is None or (row["tenant"], identity) not in approved_keys:
+            continue
+        if _pubmed_concerns(c, row["tenant"], identity):
+            _withdraw_pubmed_aliases(c, row["tenant"], identity, reconciled=True)
+            approved_keys.discard((row["tenant"], identity))
 
 
 def _concern_reviews(c, concern, tenant):
@@ -440,8 +495,10 @@ def _safety_hold(c, source, user):
             "reviewed_by_current_account": prior,
         })
     return {"hold_active": bool(items), "concerns": items,
+            "canonical_pubmed_url": pubmed_record_identity(source["url"]),
             "clearance_available": False,
-            "notice": "Recorded concern reviews document local follow-up only. Approvals remain blocked; no clearance, external referral or clinical determination."}
+            "notice": ("Recorded concern reviews document local follow-up only. Approvals remain blocked; no clearance, external referral or clinical determination."
+                       if items else "No matching recorded PubMed safety hold. This does not establish clearance, source currency or clinical validity.")}
 
 
 def install_knowledge(app, ctx):
@@ -748,18 +805,18 @@ def install_knowledge(app, ctx):
                             raise HTTPException(409, "Previously reviewed ClinVar versions require EFetch version provenance.")
                         if validated_metadata(provenance)[2] < validated_metadata(previous)[2]:
                             raise HTTPException(409, "Use ClinVar version metadata at or after the previous reviewed snapshot.")
-            # Do not let an older receipt or an unlinked manual excerpt bypass
-            # a recorded metadata-change quarantine for the same canonical URL.
+            # A positive concern follows the recognized PubMed record identity,
+            # independently of the exact URL's immutable version history.
+            if _pubmed_concerns(c, user["tenant"], current["url"]):
+                raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
+            # Ordinary (nonpositive) metadata-change quarantine rules remain
+            # exact-URL scoped and preserve existing replacement behavior.
             quarantined = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
                                          "JOIN dev_evidence_sources s ON s.id=o.source_id "
                                          "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined' "
                                          "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
                                     {"t": user["tenant"], "u": current["url"]}).mappings().first()
             if quarantined:
-                # Independent review records never grant clearance; the same
-                # positive quarantine lineage drives detail and approval.
-                if _pubmed_concerns(c, user["tenant"], current["url"]):
-                    raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
                 latest = _observation_json(quarantined)["snapshot"]
                 if latest["provider"] == "clinvar" and latest["record"].get("vcv_accession_version_reported"):
                     if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
@@ -893,7 +950,8 @@ def install_knowledge(app, ctx):
                                  {"s": source_id, "h": digest}).mappings().first()
             if existing:
                 return {"source_id": source_id, "status": current["status"],
-                        "observation": _observation_json(existing), "deduplicated": True}
+                        "observation": _observation_json(existing), "deduplicated": True,
+                        "identity_alias_withdrawals": 0}
             if current["status"] != "approved":
                 raise HTTPException(409, "Only an approved source version can receive a new observation.")
             try:
@@ -909,14 +967,19 @@ def install_knowledge(app, ctx):
                             {"s": source_id, "v": current["version_sha256"], "j": snapshot, "h": digest,
                              "o": observed_at, "r": outcome, "u": user["id"], "at": _now()})
             observation_id = row.lastrowid
+            alias_withdrawals = 0
             if outcome == "metadata_changed_quarantined":
                 _withdraw_source(c, source_id)
+                if candidate["provider"] == "pubmed" and publication_safety_concern(candidate["record"]):
+                    alias_withdrawals = _withdraw_pubmed_aliases(
+                        c, user["tenant"], current["url"], actor_id=user["id"])
             ctx.audit(c, user, outcome, "evidence_source", source_id)
             recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
                                       "JOIN dev_users u ON u.id=o.recorded_by WHERE o.id=:id"),
                                  {"id": observation_id}).mappings().one()
             return {"source_id": source_id, "status": "revoked" if outcome == "metadata_changed_quarantined" else current["status"],
-                    "observation": _observation_json(recorded), "deduplicated": False}
+                    "observation": _observation_json(recorded), "deduplicated": False,
+                    "identity_alias_withdrawals": alias_withdrawals}
 
     @router.post("/search")
     def search(body: SearchIn, user=Depends(ctx.clinician)):

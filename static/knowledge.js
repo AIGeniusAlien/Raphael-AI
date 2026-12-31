@@ -116,7 +116,8 @@
     if(!hold?.hold_active)return;
     const block=element('section');
     block.append(element('h4','PubMed safety hold'),
-      element('p','Ordinary approval is blocked for this canonical source across its versions. Review records cannot clear the hold or restore retrieval. No external notification is sent.','warning'));
+      element('p','Ordinary approval is blocked for this PMID across recognized PubMed URLs and versions. Review records cannot clear the hold or restore retrieval. No external notification is sent.','warning'));
+    if(hold.canonical_pubmed_url&&hold.canonical_pubmed_url!==source.url)block.appendChild(sourceLink(hold.canonical_pubmed_url));
     for(const concern of hold.concerns){
       const section=element('section');
       section.append(element('h4','Recorded concern — source version '+concern.source_version),
@@ -372,7 +373,7 @@
       ' This is not a content, rights, clinical currency or retraction finding.'));
     block.appendChild(element('p','Stored metadata SHA-256: '+oldHash,'meta'));
     const label=element('label',undefined,'checkbox'),check=element('input');check.type='checkbox';
-    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern blocks ordinary reapproval pending independent resolution.':'A new reviewed excerpt is required.')));
+    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern also withdraws approved versions of the same PMID at recognized PubMed URLs and blocks ordinary reapproval.':'A new reviewed excerpt is required.')));
     block.appendChild(label);
     const button=element('button','Record metadata comparison');button.type='button';button.disabled=true;
     let busy=false,recorded=false;
@@ -391,7 +392,7 @@
         await loadSources();
         if(generation!==expected)return;
         status(result.observation.outcome==='metadata_changed_quarantined'
-          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval pending independent resolution.':'Submit and review a new authorized excerpt.')
+          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval across recognized PubMed URLs. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':'Submit and review a new authorized excerpt.')
           : result.status!=='approved'
             ? 'Metadata comparison already recorded; this source is no longer approved for active retrieval.'
             : 'Metadata comparison recorded. Matching metadata does not establish content currency or clinical validity.');

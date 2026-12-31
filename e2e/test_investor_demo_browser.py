@@ -108,6 +108,13 @@ class InvestorDemoBrowserTests(unittest.TestCase):
                 login(patient, patient_base, 'patient')
                 clinician.reload()
                 expect(clinician.locator('#workspace')).to_be_visible()
+                expect(clinician.locator('#role-heading')).to_have_text('Your clinical workspace')
+                expect(clinician.locator('#intelligence-link')).to_be_visible()
+                expect(clinician.locator('#patient-ai-link')).to_be_hidden()
+                expect(patient.locator('#role-heading')).to_have_text('Your health workspace')
+                expect(patient.locator('#patient-ai-link')).to_be_visible()
+                expect(patient.locator('#intelligence-link')).to_be_hidden()
+                self.assertTrue(patient.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
                 # 2. The patient sees approved information only.
                 expect(patient.locator('#notes')).to_contain_text(APPROVED_NOTE)
                 expect(patient.locator('#notes')).not_to_contain_text('UNSIGNED DRAFT')
@@ -151,6 +158,8 @@ class InvestorDemoBrowserTests(unittest.TestCase):
                 # 7. Signing out one role leaves the other signed in.
                 patient.locator('#logout').click()
                 expect(patient.locator('#login-panel')).to_be_visible()
+                expect(patient.locator('#role-landing')).to_be_hidden()
+                expect(patient.locator('#patient-ai-link')).to_be_hidden()
                 self.assertEqual(context.request.get(patient_base + '/api/dev/session').status, 401)
                 self.assertEqual(context.request.get(clinician_base + '/api/dev/session').status, 200)
                 clinician.goto(clinician_base + '/')

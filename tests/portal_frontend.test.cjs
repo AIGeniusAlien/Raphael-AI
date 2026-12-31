@@ -363,3 +363,28 @@ test('reload with pending sign-out retries invalidation before restoring any pat
   assert.equal(elements.get('workspace').hidden,true);
   assert.equal(storage['raphael-signout-pending'],undefined);
 });
+
+test('authenticated role entry prioritizes the correct conversation workspace and clears it on sign out', async () => {
+  for (const [user,visible,hidden,heading] of [[physician,'intelligence-link','patient-ai-link','Your clinical workspace'], [patientUser,'patient-ai-link','intelligence-link','Your health workspace']]) {
+    const routes = {...recordRoutes(user), 'POST /api/dev/logout':{data:{ok:true}}};
+    const {api,elements} = await controller(routes);
+    assert.equal(elements.get('role-landing').hidden,false);
+    assert.equal(elements.get(visible).hidden,false);
+    assert.equal(elements.get(hidden).hidden,true);
+    assert.equal(elements.get('role-heading').textContent,heading);
+    await api.logout();
+    assert.equal(elements.get('role-landing').hidden,true);
+    assert.equal(elements.get('intelligence-link').hidden,true);
+    assert.equal(elements.get('patient-ai-link').hidden,true);
+    assert.equal(elements.get('role-heading').textContent,'');
+  }
+});
+
+test('unknown authenticated role never receives a patient or clinician workspace or record request', async () => {
+  const {api,elements,calls} = await controller({'GET /api/dev/session':{data:{...physician,role:'unknown'}}});
+  assert.equal(api.state.user,null);
+  assert.equal(elements.get('workspace').hidden,true);
+  assert.equal(elements.get('role-landing').hidden,true);
+  assert.match(elements.get('status').textContent,/not authorized/);
+  assert.deepEqual(calls.map(call=>call.path),['/api/dev/session']);
+});

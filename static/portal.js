@@ -44,6 +44,11 @@
     clearChart();
     byId('patients').replaceChildren();
     byId('workspace').hidden = true;
+    byId('role-landing').hidden = true;
+    byId('intelligence-link').hidden = true;
+    byId('patient-ai-link').hidden = true;
+    byId('role-heading').textContent = '';
+    byId('role-intro').textContent = '';
     byId('login-panel').hidden = false;
     byId('logout').hidden = true;
     byId('session-label').textContent = '';
@@ -106,6 +111,11 @@
 
   async function enter(user, expectedEpoch) {
     if (state.sessionEpoch !== expectedEpoch) return false;
+    if (!user || !['patient', 'clinician', 'org_admin'].includes(user.role)) {
+      clearSession();
+      status('This account is not authorized for a supported development workspace.', true);
+      return false;
+    }
     state.sessionEpoch += 1;
     clearChart();
     state.user = user;
@@ -125,8 +135,13 @@
     byId('knowledge-link').hidden = !clinician();
     byId('jobs-link').hidden = !clinician();
     byId('procedures-link').hidden = !(clinician() || user.role === 'patient');
+    byId('role-heading').textContent = clinician() ? 'Your clinical workspace' : 'Your health workspace';
+    byId('role-intro').textContent = clinician()
+      ? 'Start with Raphael conversations, then review authorized charts, evidence, documentation and care coordination.'
+      : 'Start with health education, or review your own records, approved notes and authorized sharing.';
     byId('intelligence-link').hidden = !clinician();
-    byId('patient-ai-link').hidden = clinician();
+    byId('patient-ai-link').hidden = user.role !== 'patient';
+    byId('role-landing').hidden = false;
     byId('chart-access-link').hidden = clinician();
     byId('notes-explanation').textContent = clinician()
       ? 'Draft notes require your explicit review and approval before a patient account can view them. Approval here is a development workflow, not a qualified electronic signature.'

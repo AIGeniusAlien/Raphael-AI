@@ -65,3 +65,20 @@ body { width:100%; max-width:100%; }
 #account,#account section,#account form { min-width:0; max-width:100%; overflow-wrap:anywhere; }
 #account :is(pre,code,p,label,nav,a,button) { overflow-wrap:anywhere; }
 #account :is(input,select,textarea) { min-width:0; max-width:100%; }
+
+/* Role-specific portal entry: conversation is primary; all specialist tools remain accessible. */
+.portal-brand { display:flex; align-items:center; gap:.8rem; min-width:0; }
+.portal-brand img { object-fit:contain; flex:0 0 auto; }
+.portal-brand h1 { margin:0; }
+.portal-brand-caption { margin:0; color:#405c68; font-size:.8rem; overflow-wrap:anywhere; }
+#workspace > .role-landing { grid-column:1/-1; min-width:0; padding:clamp(1rem,3vw,2rem); display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:1.25rem; align-items:center; border:1px solid #cadbe2; border-radius:1rem; background:#fff; }
+.role-landing h2 { margin:0 0 .35rem; font-size:clamp(1.35rem,3vw,2rem); letter-spacing:-.025em; overflow-wrap:anywhere; }
+.role-landing-copy p { margin:.35rem 0; color:#405c68; max-width:45rem; overflow-wrap:anywhere; }
+.primary-chat-link { display:flex; flex-direction:column; gap:.45rem; min-width:0; border-radius:.9rem; border:1px solid #0b5967; background:#12394b; color:white; padding:1.15rem; text-decoration:none; overflow-wrap:anywhere; }
+.primary-chat-link strong { font-size:1.2rem; }
+.primary-chat-link span { line-height:1.5; }
+.primary-chat-action { font-weight:700; color:#d4f4ef; }
+.primary-chat-link:hover, .primary-chat-link:focus-visible { outline:3px solid #aa5c00; outline-offset:3px; text-decoration:underline; }
+#workspace > .portal-tools { padding:0; gap:.5rem; }
+#workspace > .portal-tools a { min-width:0; overflow-wrap:anywhere; min-height:44px; display:flex; align-items:center; }
+@media (max-width:760px) { #workspace > .role-landing { grid-template-columns:minmax(0,1fr); padding:1rem; } }

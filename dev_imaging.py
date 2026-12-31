@@ -5,6 +5,8 @@ No imaging model or automatic diagnostic interpretation is included.
 import hashlib
 import io
 import json
+import struct
+import zlib
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -12,7 +14,6 @@ import numpy as np
 import pydicom
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy import text
 
@@ -161,9 +162,29 @@ def preview_png(data, frame=0):
     scaled = np.zeros(pixels.shape, dtype=np.uint8) if high == low else np.rint((pixels-low) * 255.0 / (high-low)).astype(np.uint8)
     if metadata["photometric_interpretation"] == "MONOCHROME1":
         scaled = 255 - scaled
-    output = io.BytesIO()
-    Image.fromarray(scaled, mode="L").save(output, format="PNG")
-    return output.getvalue()
+    return _encode_grayscale_png(scaled)
+
+
+def _encode_grayscale_png(pixels):
+    """Encode only validated 8-bit grayscale pixels without a general image parser.
+
+    This synthetic display path does not import Pillow/ImageMath, accept TIFF,
+    or decode arbitrary raster data. The PNG layout uses unfiltered scanlines.
+    """
+    if pixels.ndim != 2 or pixels.dtype != np.uint8:
+        raise ValueError("PNG preview requires a two-dimensional uint8 array.")
+    rows, columns = pixels.shape
+    if not (1 <= rows <= 2048 and 1 <= columns <= 2048) or rows * columns > MAX_PIXELS:
+        raise ValueError("PNG preview dimensions exceed the development limit.")
+
+    def chunk(kind, payload):
+        contents = kind + payload
+        return struct.pack(">I", len(payload)) + contents + struct.pack(">I", zlib.crc32(contents))
+
+    header = struct.pack(">IIBBBBB", columns, rows, 8, 0, 0, 0, 0)
+    scanlines = b"".join(b"\x00" + row.tobytes() for row in pixels)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(scanlines)) + chunk(b"IEND", b""))
 
 
 class ReportInput(BaseModel):

@@ -1,0 +1,344 @@
+{
+  "status": "SOURCE_REMEDIATED_CANDIDATE_CI_VERIFICATION_PENDING",
+  "date": "2026-12-31",
+  "baseline": {
+    "run_id": 52922152256,
+    "job_id": 163844589198,
+    "head_sha": "3ceba4753e98e40539900c2996ffcfc5429e3876",
+    "artifact_id": 18311258497,
+    "artifact_sha256": "7112db6971c8d065c71e4caeefb990e801d8b7e66bb9b6e9523308269a109c99",
+    "audit_file": "advisory-audit.json",
+    "advisory_count": 34,
+    "package_count": 5,
+    "packages": [
+      {
+        "package": "filelock",
+        "scanned_version": "4.2.4",
+        "advisories": [
+          {
+            "id": "CVE-2026-144352",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144336",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144404",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144391",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144393",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144386",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144385",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144333",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144382",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144335",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144342",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144350",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144395",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144403",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144353",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144340",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144394",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144349",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144387",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144405",
+            "fix_versions": [
+              "4.2.12"
+            ]
+          },
+          {
+            "id": "CVE-2026-144383",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144384",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144389",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144392",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144351",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144339",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144334",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144338",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144381",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          },
+          {
+            "id": "CVE-2026-144388",
+            "fix_versions": [
+              "4.3.0"
+            ]
+          }
+        ],
+        "remediation": "pinned candidate fixed release",
+        "candidate_version": "4.3.0"
+      },
+      {
+        "package": "opentelemetry-api",
+        "scanned_version": "1.45.1",
+        "advisories": [
+          {
+            "id": "CVE-2026-126360",
+            "fix_versions": [
+              "1.45.2"
+            ]
+          }
+        ],
+        "remediation": "pinned candidate fixed release",
+        "candidate_version": "1.45.2"
+      },
+      {
+        "package": "pillow",
+        "scanned_version": "13.0.0",
+        "advisories": [
+          {
+            "id": "CVE-2026-137940",
+            "fix_versions": []
+          }
+        ],
+        "remediation": "removed from manifests and bounded DICOM PNG runtime",
+        "candidate_version": null
+      },
+      {
+        "package": "pypdf",
+        "scanned_version": "6.21.4",
+        "advisories": [
+          {
+            "id": "CVE-2026-150312",
+            "fix_versions": [
+              "7.2.0"
+            ]
+          }
+        ],
+        "remediation": "pinned candidate fixed release",
+        "candidate_version": "7.2.0"
+      },
+      {
+        "package": "transformers",
+        "scanned_version": "5.20.2",
+        "advisories": [
+          {
+            "id": "CVE-2026-145808",
+            "fix_versions": [
+              "5.25.0"
+            ]
+          }
+        ],
+        "remediation": "pinned candidate fixed release",
+        "candidate_version": "5.25.0"
+      }
+    ]
+  },
+  "candidate_metadata_checks": {
+    "filelock": {
+      "version": "4.3.0",
+      "source": "https://pypi.org/pypi/filelock/4.3.0/json",
+      "observed_active_advisory_count": 0
+    },
+    "opentelemetry-api": {
+      "version": "1.45.2",
+      "source": "https://pypi.org/pypi/opentelemetry-api/1.45.2/json",
+      "observed_active_advisory_count": 0
+    },
+    "pypdf": {
+      "version": "7.2.0",
+      "source": "https://pypi.org/pypi/pypdf/7.2.0/json",
+      "observed_active_advisory_count": 0
+    },
+    "transformers": {
+      "version": "5.25.0",
+      "source": "https://pypi.org/pypi/transformers/5.25.0/json",
+      "observed_active_advisory_count": 0
+    },
+    "huggingface-hub": {
+      "version": "2.4.0",
+      "source": "https://pypi.org/pypi/huggingface-hub/2.4.0/json",
+      "observed_active_advisory_count": 0
+    },
+    "kernels": {
+      "version": "0.19.1",
+      "source": "https://pypi.org/pypi/kernels/0.19.1/json",
+      "observed_active_advisory_count": 0
+    },
+    "tomlkit": {
+      "version": "0.13.3",
+      "source": "https://pypi.org/pypi/tomlkit/0.13.3/json",
+      "observed_active_advisory_count": 0
+    }
+  },
+  "dependency_scope_notes": [
+    "Pillow 13.0.0 metadata reported GHSA-rr9w-vmjp-9cg9 with no patched release in pip-audit artifact. Removed dependency instead of suppressing audit.",
+    "Direct runtime, lock, and packaging pins synchronized. The new transformers metadata requires huggingface-hub and kernels; kernels adds tomlkit. Core dependency metadata for pydicom, transformers and sentence-transformers does not require Pillow.",
+    "Application PNG encoding now accepts only bounded 2D uint8 pixels and emits a standard lossless PNG using struct/zlib. DICOM bounds and existing authorization unchanged.",
+    "Dependency audit now collects all available scans even when a preceding audit fails; no continue-on-error or advisory skip is enabled."
+  ],
+  "local_tests": [
+    {
+      "suite": "test_dev_imaging.py",
+      "pass": 18,
+      "fail": 0,
+      "scope": "shared lightweight synthetic dependencies; no Pillow calls in runtime or test readback"
+    },
+    {
+      "suite": "test_dependency_audit.py",
+      "pass": 6,
+      "fail": 0,
+      "skipped": 1,
+      "scope": "manifest consistency, local advisory success/failure, no-optional-ML profile; real ML stack absent"
+    },
+    {
+      "suite": "test_dev_chart.py",
+      "pass": 16,
+      "fail": 0,
+      "scope": "installed pypdf 7.2.0 isolated overlay; authorized synthetic chart workflow"
+    },
+    {
+      "suite": "test_dev_messaging.py",
+      "pass": 13,
+      "fail": 0,
+      "scope": "installed pypdf 7.2.0 isolated overlay; authorized synthetic messaging/attachment workflow"
+    }
+  ],
+  "release_gate": "Fresh exact-source CI must install locked CPU runtime, pass pip check, run all three scans, and complete regression + local ML smoke. No clinical validation, production data use, release authorization or vulnerability-free guarantee is claimed.",
+  "candidate_wheel_verification": {
+    "installed_exact_wheels": {
+      "filelock": "4.3.0",
+      "opentelemetry-api": "1.45.2",
+      "pypdf": "7.2.0",
+      "transformers": "5.25.0",
+      "huggingface-hub": "2.4.0",
+      "kernels": "0.19.1",
+      "tomlkit": "0.13.3"
+    },
+    "scope": "Isolated local overlay; all changed/new distribution metadata core dependency constraints satisfied by checked-in lock. This is not a complete clean CPU runtime install or pip check.",
+    "filelock_smoke": "PASS: actual file lock acquisition and release on a temporary directory.",
+    "opentelemetry_smoke": "PASS: actual TraceContextTextMapPropagator extracts a fixed well-formed synthetic traceparent.",
+    "local_ml_smoke": "NOT RUN: torch absent; CI must verify full local stack without Pillow."
+  }
+}

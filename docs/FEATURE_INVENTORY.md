@@ -1,3 +1,5 @@
+> 2026-12-31 CI recovery candidate (OPX-008, PLATFORM-014, OPX-002): [exact baseline failures, candidate fixes, and test limitations](DEC31_CI_RECOVERY.md). The prior verified security/CI checkpoints retain their original source scope; fresh full-runtime and browser acceptance remain open. No canonical requirement states are promoted.
+
 > Founder-scope audit, 2026-12-31: [source-derived role, specialty and workflow reconciliation](FOUNDER_SCOPE_RECONCILIATION.md). Executable inventory exposes broad missing role acceptance without promoting canonical states or claiming clinical coverage.
 
 > 2026-12-31 portal entry increment: [scope, test evidence and role gaps](PORTAL_ENTRY_ACCEPTANCE.md). Role-specific conversation entry is implemented in the synthetic web portal; no requirement state is promoted. Current-source CI and physical-device/clinical acceptance remain open.

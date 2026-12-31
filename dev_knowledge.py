@@ -23,8 +23,11 @@ from sqlalchemy import text
 
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
-from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
+from pubmed.provenance import DiscoveryReceipts, sha256
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
+from pubmed.concern_review import (
+    DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dev_evidence_sources (
@@ -70,6 +73,16 @@ CREATE TABLE IF NOT EXISTS dev_evidence_observations (
  UNIQUE(source_id,snapshot_sha256)
 );
 CREATE INDEX IF NOT EXISTS dev_evidence_observations_source ON dev_evidence_observations(source_id,id);
+CREATE TABLE IF NOT EXISTS dev_evidence_concern_reviews (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ observation_id INTEGER NOT NULL REFERENCES dev_evidence_observations(id),
+ version_sha256 TEXT NOT NULL,
+ snapshot_sha256 TEXT NOT NULL,
+ disposition TEXT NOT NULL CHECK(disposition IN ('hold_supported','insufficient_information_keep_hold','further_authorized_review_needed')),
+ reviewed_by INTEGER NOT NULL REFERENCES dev_users(id),
+ reviewed_at TEXT NOT NULL,
+ UNIQUE(observation_id,reviewed_by)
+);
 CREATE TABLE IF NOT EXISTS dev_evidence_chunks (
  chunk_id TEXT PRIMARY KEY,
  source_id INTEGER NOT NULL REFERENCES dev_evidence_sources(id),
@@ -181,6 +194,14 @@ class ObservationIn(BaseModel):
     version_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     discovery_receipt: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
     confirm_quarantine_if_changed: StrictBool
+
+
+class ConcernReviewIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    snapshot_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    disposition: Literal["hold_supported", "insufficient_information_keep_hold", "further_authorized_review_needed"]
+    confirm_review_without_clearance: StrictBool
 
 
 class DiscoveryIn(BaseModel):
@@ -347,6 +368,80 @@ def _observation_json(row):
     result = {key: value for key, value in row.items() if key != "snapshot_json"}
     result["snapshot"] = snapshot
     return result
+
+
+def _pubmed_concerns(c, tenant, url):
+    """Find positive quarantines across the exact URL's version history."""
+    if not url.startswith("https://pubmed.ncbi.nlm.nih.gov/"):
+        return []
+    rows = c.execute(text(
+        "SELECT o.*,r.username AS recorded_by_username,r.tenant AS recorder_tenant,s.version AS source_version,"
+        "s.version_sha256 AS current_version_sha256,s.created_by AS source_created_by,"
+        "s.reviewed_by AS source_reviewed_by,s.status AS source_status,"
+        "d.snapshot_json AS original_snapshot_json,d.snapshot_sha256 AS original_snapshot_sha256 "
+        "FROM dev_evidence_observations o JOIN dev_evidence_sources s ON s.id=o.source_id "
+        "LEFT JOIN dev_users r ON r.id=o.recorded_by "
+        "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+        "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined' ORDER BY o.id DESC"),
+        {"t": tenant, "u": url}).mappings()
+    concerns = []
+    for row in rows:
+        # Keep raw original snapshot separate from the public observation.
+        item = _observation_json({k: v for k, v in row.items() if not k.startswith("original_")})
+        try:
+            original = _provenance({"snapshot_json": row["original_snapshot_json"],
+                                    "snapshot_sha256": row["original_snapshot_sha256"]})
+            if (row["source_status"] != "revoked" or original is None or row["recorder_tenant"] != tenant):
+                raise ValueError("Inconsistent quarantined source status.")
+            if positive_quarantine(original, item, row["current_version_sha256"], url):
+                # Approval can be repeated for the same source version. Exclude
+                # previous approvers as well as the latest stored approver.
+                item["prior_approvers"] = c.execute(text(
+                    "SELECT DISTINCT actor_id FROM dev_audit WHERE tenant=:t AND resource_type='evidence_source' "
+                    "AND resource_id=:s AND event='approve_evidence_source'"),
+                    {"t": tenant, "s": row["source_id"]}).scalars().all()
+                concerns.append(item)
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(409, "Stored concern lineage requires integrity review.") from None
+    return concerns
+
+
+def _concern_reviews(c, concern, tenant):
+    rows = c.execute(text(
+        "SELECT v.*,u.username AS reviewed_by_username,u.tenant AS reviewer_tenant FROM dev_evidence_concern_reviews v "
+        "LEFT JOIN dev_users u ON u.id=v.reviewed_by WHERE v.observation_id=:o "
+        "ORDER BY v.id"), {"o": concern["id"]}).mappings().all()
+    result = []
+    for row in rows:
+        if (row["reviewer_tenant"] != tenant
+                or not exact_review_binding(concern, row["version_sha256"], row["snapshot_sha256"])
+                or row["disposition"] not in DISPOSITIONS
+                or not independent_account(row["reviewed_by"], concern["recorded_by"],
+                                           concern["source_created_by"], concern["source_reviewed_by"], concern["prior_approvers"])):
+            raise HTTPException(409, "Stored concern review integrity check failed.")
+        result.append({key: value for key, value in row.items() if key != "reviewer_tenant"})
+    return result
+
+
+def _safety_hold(c, source, user):
+    concerns = _pubmed_concerns(c, user["tenant"], source["url"])
+    items = []
+    for concern in concerns:
+        reviews = _concern_reviews(c, concern, user["tenant"])
+        prior = any(review["reviewed_by"] == user["id"] for review in reviews)
+        eligible = independent_account(user["id"], concern["recorded_by"],
+                                       concern["source_created_by"], concern["source_reviewed_by"], concern["prior_approvers"])
+        items.append({
+            "observation_id": concern["id"], "source_id": concern["source_id"],
+            "source_version": concern["source_version"], "version_sha256": concern["version_sha256"],
+            "snapshot_sha256": concern["snapshot_sha256"], "observed_at": concern["observed_at"],
+            "recorded_by_username": concern["recorded_by_username"], "record": concern["snapshot"]["record"],
+            "reviews": reviews, "can_review": eligible and not prior and len(reviews) < MAX_REVIEWS_PER_CONCERN,
+            "reviewed_by_current_account": prior,
+        })
+    return {"hold_active": bool(items), "concerns": items,
+            "clearance_available": False,
+            "notice": "Recorded concern reviews document local follow-up only. Approvals remain blocked; no clearance, external referral or clinical determination."}
 
 
 def install_knowledge(app, ctx):
@@ -614,7 +709,9 @@ def install_knowledge(app, ctx):
     @router.get("/sources/{source_id}")
     def source(source_id: int, user=Depends(ctx.clinician)):
         with engine.begin() as c:
-            result = _source_json(_source(c, source_id, user["tenant"]))
+            current = _source(c, source_id, user["tenant"])
+            result = _source_json(current)
+            result["safety_hold"] = _safety_hold(c, current, user)
             ctx.audit(c, user, "read_evidence_source", "evidence_source", source_id)
             return result
 
@@ -659,19 +756,10 @@ def install_knowledge(app, ctx):
                                          "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
                                     {"t": user["tenant"], "u": current["url"]}).mappings().first()
             if quarantined:
-                # A fresh summary or manual excerpt cannot clear an explicitly
-                # recorded positive PubMed safety concern. Search all quarantines
-                # for this exact tenant/canonical URL, including older versions.
-                # No clearance workflow is implemented in this synthetic release.
-                if current["url"].startswith("https://pubmed.ncbi.nlm.nih.gov/"):
-                    prior = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
-                                           "JOIN dev_evidence_sources s ON s.id=o.source_id "
-                                           "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined'"),
-                                      {"t": user["tenant"], "u": current["url"]}).mappings()
-                    for row in prior:
-                        safety = _observation_json(row)["snapshot"]
-                        if safety["provider"] == "pubmed" and publication_safety_concern(safety["record"]):
-                            raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
+                # Independent review records never grant clearance; the same
+                # positive quarantine lineage drives detail and approval.
+                if _pubmed_concerns(c, user["tenant"], current["url"]):
+                    raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
                 latest = _observation_json(quarantined)["snapshot"]
                 if latest["provider"] == "clinvar" and latest["record"].get("vcv_accession_version_reported"):
                     if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
@@ -696,6 +784,44 @@ def install_knowledge(app, ctx):
                            "FROM dev_evidence_chunks WHERE source_id=:id"), {"title": current["title"], "id": source_id})
             ctx.audit(c, user, "approve_evidence_source", "evidence_source", source_id)
             return _source_json(_source(c, source_id, user["tenant"]))
+
+    @router.post("/sources/{source_id}/concerns/{observation_id}/reviews")
+    def review_concern(source_id: int, observation_id: int, body: ConcernReviewIn,
+                       request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
+        if body.confirm_review_without_clearance is not True:
+            raise HTTPException(422, "Explicitly acknowledge that this review does not clear the hold.")
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            source = _source(c, source_id, user["tenant"])
+            concern = next((item for item in _pubmed_concerns(c, user["tenant"], source["url"])
+                            if item["source_id"] == source_id and item["id"] == observation_id), None)
+            if concern is None:
+                raise HTTPException(404, "Recorded concern not found for this source version.")
+            if not exact_review_binding(concern, body.version_sha256, body.snapshot_sha256):
+                raise HTTPException(409, "Review the exact quarantined version and recorded observation.")
+            if not independent_account(user["id"], concern["recorded_by"],
+                                       concern["source_created_by"], concern["source_reviewed_by"], concern["prior_approvers"]):
+                raise HTTPException(403, "A separate clinician account from the source author, approver and observation recorder is required.")
+            reviews = _concern_reviews(c, concern, user["tenant"])
+            prior = next((item for item in reviews if item["reviewed_by"] == user["id"]), None)
+            if prior is not None:
+                if prior["disposition"] != body.disposition:
+                    raise HTTPException(409, "Recorded concern reviews are immutable.")
+                return {"review": prior, "hold_active": True, "clearance_available": False, "deduplicated": True}
+            if len(reviews) >= MAX_REVIEWS_PER_CONCERN:
+                raise HTTPException(409, "Local concern review history limit reached; the hold remains active.")
+            row = c.execute(text(
+                "INSERT INTO dev_evidence_concern_reviews(observation_id,version_sha256,snapshot_sha256,"
+                "disposition,reviewed_by,reviewed_at) VALUES(:o,:v,:s,:d,:u,:at)"),
+                {"o": observation_id, "v": body.version_sha256, "s": body.snapshot_sha256,
+                 "d": body.disposition, "u": user["id"], "at": _now()})
+            review_id = row.lastrowid
+            ctx.audit(c, user, "record_evidence_concern_review", "evidence_concern_review", review_id)
+            review = next(item for item in _concern_reviews(c, concern, user["tenant"]) if item["id"] == review_id)
+            return {"review": review, "hold_active": True, "clearance_available": False, "deduplicated": False}
 
     @router.post("/sources/{source_id}/revoke")
     def revoke(source_id: int, request: Request, user=Depends(ctx.clinician)):

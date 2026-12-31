@@ -378,3 +378,67 @@ test('ClinVar version response fails closed on mismatched accession or stale top
     if(!stale)assert.match(c.elements.get('status').textContent,/Unexpected ClinVar version response/);
   }
 });
+
+const concernSource={
+  id:31,version:1,version_sha256:'a'.repeat(64),status:'revoked',title:'Synthetic held source',
+  url:'https://pubmed.ncbi.nlm.nih.gov/123/',org:'Synthetic',source_type:'fixture',tier:'D',content:'Violet fixture',
+  content_sha256:'b'.repeat(64),license_declaration:'Synthetic permission',verification_notice:'No independent verification.',
+};
+const concern={observation_id:19,source_id:31,source_version:1,version_sha256:'a'.repeat(64),
+  snapshot_sha256:'c'.repeat(64),observed_at:'2026-12-31T00:00:00Z',recorded_by_username:'recorder',
+  record:{id:'123',linked_publication_notices_reported:[{relation:'RetractionIn',pmid:'456'}]},
+  reviews:[],can_review:true,reviewed_by_current_account:false};
+const descendant=(node,predicate)=>predicate(node)?node:(node.children||[]).map(child=>descendant(child,predicate)).find(Boolean);
+const withHold=(source,entry)=>({...source,safety_hold:{hold_active:true,clearance_available:false,concerns:[entry]}});
+
+test('recorded PubMed hold is displayed across replacement versions and blocks ordinary approval',async()=>{
+  const replacement={...concernSource,id:32,version:2,status:'pending',version_sha256:'d'.repeat(64)};
+  const c=controller(false,(path)=>{
+    if(path==='/api/dev/knowledge/sources/32')return {status:200,data:withHold(replacement,concern)};
+    assert.equal(path,'/api/dev/knowledge/sources/31');
+    return {status:200,data:withHold(concernSource,{...concern,can_review:false})};
+  },[replacement,concernSource]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  assert.ok(texts(detail).some(text=>text.includes('Ordinary approval is blocked')));
+  assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
+  assert.equal(descendant(detail,el=>el.textContent==='Record independent-account review'),undefined);
+  descendant(detail,el=>el.textContent==='Open the exact quarantined version').listeners.click();await turn();
+  assert.ok(texts(detail).some(text=>text.includes('A separate eligible clinician account is required')));
+  assert.equal(descendant(detail,el=>el.textContent==='Record independent-account review'),undefined);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+});
+
+test('separate clinician review binds both hashes and disposition, never clearance or approval',async()=>{
+  let reviewed=false;
+  const review={disposition:'further_authorized_review_needed',reviewed_by_username:'reviewer',reviewed_at:'2026-12-31T01:00:00Z'};
+  const c=controller(false,(path,options)=>{
+    if(path==='/api/dev/knowledge/sources/31')return {status:200,data:withHold(concernSource,reviewed?
+      {...concern,reviews:[review],can_review:false,reviewed_by_current_account:true}:concern)};
+    assert.equal(path,'/api/dev/knowledge/sources/31/concerns/19/reviews');
+    assert.deepEqual(JSON.parse(options.body),{version_sha256:'a'.repeat(64),snapshot_sha256:'c'.repeat(64),
+      disposition:'further_authorized_review_needed',confirm_review_without_clearance:true});
+    reviewed=true;
+    return {status:200,data:{review,hold_active:true,clearance_available:false,deduplicated:false}};
+  },[concernSource]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  const submit=descendant(detail,el=>el.textContent==='Record independent-account review');
+  const select=descendant(detail,el=>el.tag==='select');
+  const check=descendant(detail,el=>el.tag==='input'&&el.type==='checkbox');
+  assert.equal(submit.disabled,true);
+  submit.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+  select.value='further_authorized_review_needed';select.listeners.change();assert.equal(submit.disabled,true);
+  check.checked=true;check.listeners.change();assert.equal(submit.disabled,false);
+  submit.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+  assert.ok(texts(detail).some(text=>text.includes('reviewer')&&text.includes('hold remains active')));
+  assert.match(c.elements.get('status').textContent,/no clearance or referral was issued/);
+  assert.equal(descendant(detail,el=>el.textContent==='Record independent-account review'),undefined);
+  assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
+  submit.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+});

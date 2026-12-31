@@ -1,5 +1,6 @@
 """Deterministic comparison of normalized registry metadata, not clinical truth."""
 from datetime import datetime, timezone
+import re
 
 from pubmed.provenance import candidate_url, canonical_json, sha256
 
@@ -25,6 +26,14 @@ def validated_metadata(snapshot):
     identity = (provider, record.get("id"), record.get("url"))
     if candidate_url(provider, record.get("id")) != record.get("url"):
         raise ValueError("Metadata identity mismatch.")
+    if "vcv_accession_version_reported" in record:
+        from pubmed.clinvar_version import expected_accession
+        version = record["vcv_accession_version_reported"]
+        if (provider != "clinvar" or not isinstance(version, str)
+                or not re.fullmatch(re.escape(expected_accession(record["id"])) + r"\.[1-9][0-9]{0,8}", version)
+                or (record.get("accession_reported") and "." in record["accession_reported"]
+                    and version != record["accession_reported"])):
+            raise ValueError("Invalid VCV version provenance.")
     fingerprint = record.get("metadata_sha256")
     if fingerprint != sha256(canonical_json({k: v for k, v in record.items() if k != "metadata_sha256"})):
         raise ValueError("Metadata fingerprint mismatch.")
@@ -41,6 +50,9 @@ def compare_observation(original, candidate, last_observed_at=None):
     identity, digest, observed_at = validated_metadata(candidate)
     if prior_identity != identity:
         raise ValueError("Observation is for another source.")
+    if (prior_identity[0] == "clinvar" and original["record"].get("vcv_accession_version_reported")
+            and not candidate["record"].get("vcv_accession_version_reported")):
+        raise ValueError("Version-enriched ClinVar observations require EFetch version metadata.")
     if last_observed_at is not None:
         prior_at = max(prior_at, timestamp(last_observed_at))
     if observed_at <= prior_at:

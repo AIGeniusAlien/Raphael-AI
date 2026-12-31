@@ -92,3 +92,11 @@ async def efetch_pubmed_xml(identifier: str, *, transport=None) -> bytes:
     return await _get_bytes("efetch.fcgi", _params({
         "db": "pubmed", "id": identifier, "retmode": "xml",
     }), transport=transport)
+
+
+async def efetch_clinvar_xml(identifier: str, *, transport=None) -> bytes:
+    """Fetch one latest VCV by its deterministic accession; never retain XML."""
+    from pubmed.clinvar_version import expected_accession
+    return await _get_bytes("efetch.fcgi", _params({
+        "db": "clinvar", "id": expected_accession(identifier), "rettype": "vcv", "retmode": "xml",
+    }), transport=transport)

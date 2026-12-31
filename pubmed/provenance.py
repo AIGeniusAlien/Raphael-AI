@@ -130,7 +130,7 @@ class DiscoveryReceipts:
         while self.entries and next(iter(self.entries.values()))[0] <= now:
             self.entries.popitem(last=False)
 
-    def resolve(self, receipt, scope, url, *, observation_binding=None):
+    def _resolve(self, receipt, scope, *, observation_binding=None):
         with self.lock:
             self._expire(self.clock())
             entry = self.entries.get(receipt)
@@ -138,6 +138,17 @@ class DiscoveryReceipts:
                     or (entry[3] is not None and entry[3] != observation_binding)):
                 raise ValueError("Discovery receipt unavailable.")
             snapshot = entry[2]
+        return snapshot
+
+    def resolve_candidate(self, receipt, scope, provider):
+        """Only intake-capable receipts may initiate candidate enrichment."""
+        snapshot = json.loads(self._resolve(receipt, scope))
+        if snapshot["provider"] != provider:
+            raise ValueError("Wrong registry receipt.")
+        return snapshot
+
+    def resolve(self, receipt, scope, url, *, observation_binding=None):
+        snapshot = self._resolve(receipt, scope, observation_binding=observation_binding)
         if json.loads(snapshot)["record"]["url"] != url:
             raise ValueError("Source URL does not match discovery receipt.")
         return snapshot

@@ -171,6 +171,11 @@ class SourceVersionCheckIn(BaseModel):
     version_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class ClinVarVersionCandidateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    discovery_receipt: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
 class ObservationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
@@ -419,6 +424,56 @@ def install_knowledge(app, ctx):
         finally:
             discovery_lock.release()
 
+    @router.post("/discovery/clinvar/version-candidate")
+    async def clinvar_version_candidate(body: ClinVarVersionCandidateIn, request: Request, user=Depends(ctx.clinician)):
+        nonlocal next_discovery
+        from dev_account import session_active
+        from pubmed.research_registries import recheck_clinvar_version
+        if not discovery_enabled():
+            raise HTTPException(503, "Public metadata discovery is disabled.")
+        scope = receipt_scope(request, user)
+        def candidate():
+            try:
+                return receipts.resolve_candidate(body.discovery_receipt, scope, "clinvar")
+            except (ValueError, TypeError):
+                raise HTTPException(409, "Select a current ClinVar discovery candidate.") from None
+        if not discovery_lock.acquire(blocking=False):
+            raise HTTPException(429, "Public discovery is busy; try again later.")
+        try:
+            if time.monotonic() < next_discovery:
+                raise HTTPException(429, "Public discovery cooldown; try again later.")
+            with engine.begin() as c:
+                if not session_active(c, request, user):
+                    raise HTTPException(401, "Session revoked.")
+            original = candidate()
+            identifier, topic, url = original["record"]["id"], original["topic"], original["record"]["url"]
+            try:
+                async with asyncio.timeout(35):
+                    result = await recheck_clinvar_version(identifier, topic)
+                records = result.get("records")
+                if (not isinstance(records, list) or len(records) != 1
+                        or records[0].get("id") != identifier or records[0].get("url") != url
+                        or not records[0].get("vcv_accession_version_reported")):
+                    raise ValueError("Exact ClinVar version identity unavailable.")
+            except Exception:
+                raise HTTPException(503, "ClinVar version unavailable; no evidence was indexed.") from None
+            finally:
+                next_discovery = time.monotonic() + 2
+            with engine.begin() as c:
+                if not session_active(c, request, user):
+                    raise HTTPException(401, "Session revoked.")
+                if not discovery_enabled():
+                    raise HTTPException(503, "Public metadata discovery was disabled.")
+                if candidate() != original:
+                    raise HTTPException(409, "Discovery candidate changed; repeat discovery.")
+                ctx.audit(c, user, "clinvar_version_candidate", "evidence_source")
+            try:
+                return receipts.issue(result, "clinvar", topic, scope, 1)
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                raise HTTPException(503, "Version provenance unavailable; no evidence was indexed.") from None
+        finally:
+            discovery_lock.release()
+
     def exact_source_identity(c, source_id, version_sha256, user, allowed):
         current = _source(c, source_id, user["tenant"])
         if current["status"] != "approved" or current["version_sha256"] != version_sha256:
@@ -453,7 +508,7 @@ def install_knowledge(app, ctx):
         nonlocal next_discovery
         from dev_account import session_active
         from pubmed.discovery import recheck_pubmed
-        from pubmed.research_registries import recheck_clinvar, recheck_trials
+        from pubmed.research_registries import recheck_clinvar, recheck_clinvar_version, recheck_trials
         lookups = {"pubmed": recheck_pubmed, "clinvar": recheck_clinvar, "clinicaltrials": recheck_trials}
         if not discovery_enabled():
             raise HTTPException(503, "Public metadata discovery is disabled in this development environment.")
@@ -469,12 +524,15 @@ def install_knowledge(app, ctx):
                 if not session_active(c, request, user):
                     raise HTTPException(401, "Session revoked.")
                 provider, identifier, topic, url = exact_source_identity(c, source_id, body.version_sha256, user, allowed)
+                reviewed = _provenance(_source(c, source_id, user["tenant"]))
+                versioned = provider == "clinvar" and bool(reviewed["record"].get("vcv_accession_version_reported"))
             try:
                 async with asyncio.timeout(35):
-                    result = await (lookup_override or lookups[provider])(identifier, topic)
+                    result = await (lookup_override or (recheck_clinvar_version if versioned else lookups[provider]))(identifier, topic)
                 records = result.get("records")
                 if (not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict)
-                        or records[0].get("id") != identifier or records[0].get("url") != url):
+                        or records[0].get("id") != identifier or records[0].get("url") != url
+                        or (versioned and not records[0].get("vcv_accession_version_reported"))):
                     raise ValueError("Exact result identity mismatch.")
             except Exception:
                 raise HTTPException(503, "Exact source metadata unavailable; no source state changed.") from None
@@ -487,7 +545,7 @@ def install_knowledge(app, ctx):
                     raise HTTPException(503, "Public metadata discovery was disabled.")
                 if exact_source_identity(c, source_id, body.version_sha256, user, allowed) != (provider, identifier, topic, url):
                     raise HTTPException(409, "Source identity changed; repeat the check.")
-                ctx.audit(c, user, "pubmed_exact_notice_check" if lookup_override else provider + "_exact_metadata_check", "evidence_source", source_id)
+                ctx.audit(c, user, "pubmed_exact_notice_check" if lookup_override else "clinvar_exact_version_check" if versioned else provider + "_exact_metadata_check", "evidence_source", source_id)
             try:
                 return receipts.issue(result, provider, topic, receipt_scope(request, user), 1,
                                       observation_binding=(source_id, body.version_sha256))
@@ -580,6 +638,19 @@ def install_knowledge(app, ctx):
                               {"t": user["tenant"], "u": current["url"], "v": current["version"]}).scalar()
             if newer:
                 raise HTTPException(409, "A newer version has been reviewed or revoked; submit a new version.")
+            if current["url"].startswith("https://www.ncbi.nlm.nih.gov/clinvar/variation/"):
+                # Never silently downgrade previously reviewed VCV provenance.
+                historical = c.execute(text("SELECT d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
+                                            "JOIN dev_evidence_discovery d ON d.source_id=s.id "
+                                            "WHERE s.tenant=:t AND s.url=:u AND s.reviewed_at IS NOT NULL AND s.id!=:id"),
+                                       {"t": user["tenant"], "u": current["url"], "id": source_id}).mappings()
+                for row in historical:
+                    previous = _provenance(row)
+                    if previous["record"].get("vcv_accession_version_reported"):
+                        if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
+                            raise HTTPException(409, "Previously reviewed ClinVar versions require EFetch version provenance.")
+                        if validated_metadata(provenance)[2] < validated_metadata(previous)[2]:
+                            raise HTTPException(409, "Use ClinVar version metadata at or after the previous reviewed snapshot.")
             # Do not let an older receipt or an unlinked manual excerpt bypass
             # a recorded metadata-change quarantine for the same canonical URL.
             quarantined = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
@@ -602,6 +673,9 @@ def install_knowledge(app, ctx):
                         if safety["provider"] == "pubmed" and publication_safety_concern(safety["record"]):
                             raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
                 latest = _observation_json(quarantined)["snapshot"]
+                if latest["provider"] == "clinvar" and latest["record"].get("vcv_accession_version_reported"):
+                    if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
+                        raise HTTPException(409, "Quarantined ClinVar version metadata requires EFetch version provenance.")
                 if provenance is None:
                     raise HTTPException(409, "A recorded metadata change requires a new discovery-linked source version.")
                 try:

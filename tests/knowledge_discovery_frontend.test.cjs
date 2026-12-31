@@ -330,3 +330,51 @@ test('linked PubMed notice check is separate, exact, observation-only and render
     assert.match(c.elements.get('status').textContent,/safety concerns block ordinary reapproval/);
   }
 });
+
+test('ClinVar explicit version confirmation is receipt scoped and never submits the excerpt',async()=>{
+  const record={id:'123',title:'Synthetic metadata',url:'https://www.ncbi.nlm.nih.gov/clinvar/variation/123/',
+    accession_reported:'VCV000000123',metadata_sha256:'0'.repeat(64),discovery_receipt:'a'.repeat(43)};
+  const candidate={...result,provider:'clinvar',specialty:'hbb',records:[record],receipt_ttl_seconds:900};
+  const enriched={...candidate,records:[{...record,vcv_accession_version_reported:'VCV000000123.2',discovery_receipt:'b'.repeat(43)}]};
+  const c=controller(true,(path,options)=>{
+    if(path==='/api/dev/knowledge/discovery/clinvar')return {status:200,data:candidate};
+    assert.equal(path,'/api/dev/knowledge/discovery/clinvar/version-candidate');
+    assert.deepEqual(JSON.parse(options.body),{discovery_receipt:'a'.repeat(43)});
+    return {status:200,data:enriched};
+  });
+  await turn();c.select('clinvar');c.submit();await turn();
+  const row=c.elements.get('discovery-results').children[0];
+  const version=row.children.find(item=>item.textContent==='Confirm latest VCV version');
+  assert.ok(version);
+  version.listeners.click();await turn();
+  assert.ok(texts(row).some(text=>text.includes('VCV version from EFetch: VCV000000123.2')));
+  assert.equal(c.elements.get('url').value,'');
+  const output=row.children.at(-1);
+  const bind=output.children.find(item=>item.textContent==='Bind version-confirmed metadata to authorized excerpt');
+  bind.listeners.click();await turn();
+  assert.match(c.elements.get('intake-provenance').textContent,/VCV000000123\.2/);
+  assert.equal(c.elements.get('url').value,record.url);
+  assert.equal(c.elements.get('permission').checked,undefined);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,2);
+});
+
+test('ClinVar version response fails closed on mismatched accession or stale topic',async()=>{
+  const record={id:'123',title:'Synthetic metadata',url:'https://www.ncbi.nlm.nih.gov/clinvar/variation/123/',
+    accession_reported:'VCV000000123',metadata_sha256:'0'.repeat(64),discovery_receipt:'a'.repeat(43)};
+  const candidate={...result,provider:'clinvar',specialty:'hbb',records:[record],receipt_ttl_seconds:900};
+  for(const stale of [false,true]){
+    let resolve;
+    const pending=new Promise(done=>{resolve=done;});
+    const c=controller(true,(path)=>path.endsWith('/clinvar')?{status:200,data:candidate}:pending);
+    await turn();c.select('clinvar');c.submit();await turn();
+    const row=c.elements.get('discovery-results').children[0];
+    const version=row.children.find(item=>item.textContent==='Confirm latest VCV version');
+    version.listeners.click();await turn();
+    if(stale)c.select('clinicaltrials');
+    resolve({status:200,data:{...candidate,records:[{...record,vcv_accession_version_reported:stale?'VCV000000123.2':'VCV000000456.2'}]}});
+    await turn();
+    assert.ok(!texts(row).some(text=>text==='Bind version-confirmed metadata to authorized excerpt'));
+    assert.equal(c.elements.get('url').value,'');
+    if(!stale)assert.match(c.elements.get('status').textContent,/Unexpected ClinVar version response/);
+  }
+});

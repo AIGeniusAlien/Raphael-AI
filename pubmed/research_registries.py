@@ -6,7 +6,8 @@ from datetime import date as calendar_date, datetime, timezone
 
 import httpx
 
-from pubmed.client import esearch_clinvar, esummary_clinvar
+from pubmed.client import esearch_clinvar, esummary_clinvar, efetch_clinvar_xml
+from pubmed.clinvar_version import expected_accession, version_reported
 from pubmed.provenance import candidate_url
 
 CLINVAR_TOPICS = {
@@ -110,6 +111,24 @@ async def recheck_clinvar(identifier, topic):
     record = clinvar_record(identifier, result.get(identifier))
     return envelope("clinvar", topic, label, "ClinVar ESummary exact variation " + identifier,
                     [record], [], CLINVAR_NOTICE + " Observation only; absence is not withdrawal or clearance.")
+
+
+async def recheck_clinvar_version(identifier, topic):
+    """Cross-check latest single-record summary and authoritative VCV version."""
+    expected_accession(identifier)
+    result = await recheck_clinvar(identifier, topic)
+    version = version_reported(await efetch_clinvar_xml(identifier), identifier)
+    metadata = dict(result["records"][0])
+    reported = metadata.get("accession_reported")
+    if reported and "." in reported and reported != version:
+        raise ValueError("ClinVar summary and XML versions disagree; retry review.")
+    metadata.pop("metadata_sha256")
+    metadata["vcv_accession_version_reported"] = version
+    result["records"] = [fingerprint(metadata)]
+    result["query"] = "ClinVar ESummary + latest VCV EFetch exact variation " + identifier
+    result["retrieved_at"] = datetime.now(timezone.utc).isoformat()
+    result["notice"] = CLINVAR_NOTICE + " VCV version reported by EFetch; matching version does not establish currency or clinical validity."
+    return result
 
 
 async def _trial_response(endpoint, params, *, transport=None):

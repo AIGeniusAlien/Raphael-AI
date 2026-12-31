@@ -1,3 +1,5 @@
+> 2026-12-31 native acceptance recovery candidate (RC-004): [fresh remote CI failure and bounded clipboard verification repair](DEC31_NATIVE_EXPORT_RECOVERY.md). PR #9 regression/security passed; native development failed one case after a delayed paste exceeded intended expiry. Candidate preserves actual application expiry and session controls; new macOS CI remains pending. No canonical requirement states are promoted.
+
 > 2026-12-31 public-source discovery candidate (MK-001/002, KNOW-001/002, KNX-001/010, founder specialty scope): [medical-brain metadata discovery and test boundaries](DEC31_PUBLIC_DISCOVERY.md). Three opt-in public metadata connectors remain distinct from permitted, explicitly reviewed evidence intake; no requirement state is promoted. PR #8’s exact-source CI passed; new-source CI remains pending.
 
 > 2026-12-31 CI recovery candidate (OPX-008, PLATFORM-014, OPX-002): [exact baseline failures, candidate fixes, and test limitations](DEC31_CI_RECOVERY.md). The prior verified security/CI checkpoints retain their original source scope; fresh full-runtime and browser acceptance remain open. No canonical requirement states are promoted.

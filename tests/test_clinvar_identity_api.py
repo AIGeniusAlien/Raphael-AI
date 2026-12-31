@@ -29,7 +29,7 @@ class ClinVarIdentityAPITests(unittest.TestCase):
     term = term_fixture.PubMedIdentityHoldAPITests.term
 
     def manual(self, url, *, approved=True):
-        pending = self.intake({"url": url}, linked=False)
+        pending = self.intake({"url": url}, linked=False, content="Violet calibrator synthetic source fixture.")
         if approved:
             self.approve(pending).raise_for_status()
         return self.source(pending)
@@ -45,6 +45,7 @@ class ClinVarIdentityAPITests(unittest.TestCase):
         adjacent = self.manual(CANONICAL.replace("123", "1234"))
         pending_alias = self.manual(CANONICAL.rstrip("/"), approved=False)
         self.term(alias)
+        self.assertTrue(self.client.get(ROOT+"/terms/coverage").json()["facets"])
         hit = next(item for item in self.hits() if item["source_id"] == alias["id"])
         self.login("outsider", "beta")
         separate = self.manual(ALIAS)

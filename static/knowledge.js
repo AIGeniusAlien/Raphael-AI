@@ -3,6 +3,7 @@
   const $ = id => document.getElementById(id);
   let generation = 0;
   let sourceGeneration = 0;
+  let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   const element = (tag, value, className) => {
     const item = document.createElement(tag);
     if (value !== undefined) item.textContent = String(value);
@@ -25,7 +26,7 @@
         generation++;
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
-        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';
+        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];updateDiscoveryControls();
       }
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the fields and source permissions.');
     }
@@ -199,6 +200,65 @@
     $('term-form').reset(); await loadTerms();
     status(data.deduplicated ? 'Immutable mapping already exists; no duplicate created.' : 'Pending mapping saved. Explicit review is required before alias search.');
   }
+  function updateDiscoveryControls() {
+    const disabled = !discoveryEnabled || discoveryBusy;
+    $('discovery-provider').disabled = disabled;
+    $('discovery-specialty').disabled = disabled;
+    $('discover').disabled = disabled;
+  }
+  function selectDiscoveryProvider() {
+    const provider=discoveryProviders.find(item=>item.id===$('discovery-provider').value);
+    $('discovery-specialty').replaceChildren();
+    $('discovery-results').replaceChildren();
+    if(!provider)return;
+    for(const topic of provider.topics){const option=element('option',topic.label);option.value=topic.id;$('discovery-specialty').append(option);}
+  }
+  async function loadDiscoveryCatalog() {
+    const expected=generation, data=await api('/knowledge/discovery/catalog');
+    if(generation!==expected)return;
+    discoveryProviders=data.providers;
+    discoveryEnabled=data.enabled === true;
+    $('discovery-provider').replaceChildren();
+    for(const provider of discoveryProviders){const option=element('option',provider.label);option.value=provider.id;$('discovery-provider').append(option);}
+    selectDiscoveryProvider();
+    updateDiscoveryControls();
+    $('discovery-status').textContent=discoveryEnabled?'Select a fixed research topic.':'Public metadata lookup is disabled by the development operator.';
+    $('genomics-resources').replaceChildren();
+    for(const resource of data.resources){const row=element('p');const link=sourceLink(resource.url);link.textContent=resource.name;row.append(link,document.createTextNode(' — '+resource.notice));$('genomics-resources').append(row);}
+  }
+  async function discover() {
+    if(!discoveryEnabled || discoveryBusy)return;
+    const provider=$('discovery-provider').value, topic=$('discovery-specialty').value;
+    if(!discoveryProviders.some(item=>item.id===provider && item.topics.some(entry=>entry.id===topic)))return;
+    const expected=generation;
+    discoveryBusy=true;updateDiscoveryControls();
+    $('discovery-results').replaceChildren();
+    $('discovery-status').textContent='Retrieving unreviewed public metadata…';
+    try {
+      const data=await api('/knowledge/discovery/'+provider,{specialty:topic,limit:10});
+      if(generation!==expected)return;
+      if(data.provider!==provider || data.specialty!==topic || data.indexed!==false || data.clinical_evidence!==false)throw new Error('Unexpected metadata response; no candidates displayed.');
+      $('discovery-status').textContent=data.notice+' Retrieved '+data.retrieved_at+'.';
+      if(!data.records.length)$('discovery-results').append(element('p','No review candidates returned.'));
+      for(const item of data.records){
+        const row=element('article'),link=sourceLink(item.url);link.textContent=item.title;
+        const label=provider==='pubmed'?'PMID '+item.pmid:provider==='clinvar'?'ClinVar variation '+item.id:item.id;
+        row.append(element('h3',label),link);
+        if(provider==='pubmed')row.append(element('p',(item.publication_date_reported||'Date unavailable')+' · '+item.publication_types_reported.join(', ')));
+        if(provider==='clinvar')row.append(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+' · Original record and classification review required.'));
+        if(provider==='clinicaltrials')row.append(element('p','Registry-reported status: '+item.overall_status_reported+' · Last update: '+(item.last_update_post_date_reported||'Unavailable')+' · Results reported: '+(item.has_results_reported===null?'Unknown':item.has_results_reported?'Yes':'No')));
+        row.append(element('p','Unreviewed metadata candidate — inspect the original and separately attest reuse permission before submitting an excerpt.'),element('p','Displayed metadata SHA-256: '+item.metadata_sha256,'meta'));
+        $('discovery-results').append(row);
+      }
+      if(data.excluded.length)$('discovery-results').append(element('p',data.excluded.length+' incomplete, malformed, duplicate or concern results excluded.'));
+    } catch(error) {
+      if(generation!==expected)return;
+      $('discovery-status').textContent='Discovery unavailable; no evidence was indexed.';
+      throw error;
+    } finally {
+      discoveryBusy=false;updateDiscoveryControls();
+    }
+  }
   function bindForm(id, fn) {
     $(id).addEventListener('submit', event => {
       event.preventDefault();
@@ -209,12 +269,15 @@
   }
   async function boot() {
     bindForm('source-form', intake); bindForm('search-form', search); bindForm('term-form', saveTerm);
+    $('discovery-form').addEventListener('submit',event=>{event.preventDefault();action(discover);});
+    $('discovery-provider').addEventListener('change',selectDiscoveryProvider);
+    $('discovery-specialty').addEventListener('change',()=>$('discovery-results').replaceChildren());
     $('refresh').addEventListener('click', () => action(loadSources));
     const user = await api('/session');
     $('account').textContent = `${user.username} · ${user.tenant} · ${user.role}`;
     if (user.role !== 'clinician') throw new Error('This reviewed evidence workspace requires a clinician role.');
     $('workspace').hidden = false;
-    await loadSources();
+    await loadSources(); await loadDiscoveryCatalog();
   }
   action(boot);
 })();

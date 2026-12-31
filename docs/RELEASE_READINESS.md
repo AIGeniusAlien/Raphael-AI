@@ -1,3 +1,5 @@
+> 2026-12-31 public-source discovery candidate (MK-001/002, KNOW-001/002, KNX-001/010, founder specialty scope): [medical-brain metadata discovery and test boundaries](DEC31_PUBLIC_DISCOVERY.md). Three opt-in public metadata connectors remain distinct from permitted, explicitly reviewed evidence intake; no requirement state is promoted. PR #8’s exact-source CI passed; new-source CI remains pending.
+
 > 2026-12-31 CI recovery candidate (OPX-008, PLATFORM-014, OPX-002): [exact baseline failures, candidate fixes, and test limitations](DEC31_CI_RECOVERY.md). The prior verified security/CI checkpoints retain their original source scope; fresh full-runtime and browser acceptance remain open. No canonical requirement states are promoted.
 
 > Founder-scope audit, 2026-12-31: [source-derived role, specialty and workflow reconciliation](FOUNDER_SCOPE_RECONCILIATION.md). Executable inventory exposes broad missing role acceptance without promoting canonical states or claiming clinical coverage.

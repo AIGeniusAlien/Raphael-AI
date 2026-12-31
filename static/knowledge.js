@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   let generation = 0;
-  let sourceGeneration = 0;
+  let sourceGeneration = 0, discoveryView = 0;
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   let selectedReceipt = null;
   let loadedSources = [];
@@ -19,7 +19,7 @@
     $('url').value = item.url;
     $('url').readOnly = true;
     $('title').value = item.title.slice(0,300);
-    $('intake-provenance').textContent = provider+' '+item.id+' — server-observed metadata snapshot selected; receipt expires within '+ttl+' seconds. Supply a separately authorized excerpt and review the original record.';
+    $('intake-provenance').textContent = provider+' '+item.id+(item.vcv_accession_version_reported?' · VCV '+item.vcv_accession_version_reported:'')+' — server-observed metadata snapshot selected; receipt expires within '+ttl+' seconds. Supply a separately authorized excerpt and review the original record.';
     $('clear-provenance').hidden = false;
     status('Discovery metadata selected for pending intake. Nothing has been indexed.');
   }
@@ -269,6 +269,7 @@
     $('discover').disabled = disabled;
   }
   function selectDiscoveryProvider() {
+    discoveryView++;
     const provider=discoveryProviders.find(item=>item.id===$('discovery-provider').value);
     $('discovery-specialty').replaceChildren();
     $('discovery-results').replaceChildren();
@@ -288,10 +289,14 @@
     $('genomics-resources').replaceChildren();
     for(const resource of data.resources){const row=element('p');const link=sourceLink(resource.url);link.textContent=resource.name;row.append(link,document.createTextNode(' — '+resource.notice));$('genomics-resources').append(row);}
   }
-  function comparisonControl(row,provider,item,expected,sourceOverride=null,detailGeneration=null) {
+  function comparisonControl(row,provider,item,expected,sourceOverride=null,detailGeneration=null,expectedView=null) {
     const linked=(sourceOverride?[sourceOverride]:loadedSources).find(source=>source.status==='approved' && source.url===item.url
       && source.discovery_provenance?.provider===provider && source.discovery_provenance.record.id===item.id);
     if(!linked)return;
+    if(provider==='clinvar'&&linked.discovery_provenance.record.vcv_accession_version_reported&&!item.vcv_accession_version_reported){
+      row.appendChild(element('p','This approved source has EFetch version provenance. Confirm the candidate version before comparison.'));
+      return;
+    }
     const oldHash=linked.discovery_provenance.record.metadata_sha256;
     const changed=oldHash!==item.metadata_sha256;
     const safetyConcern=provider==='pubmed'&&!!(item.linked_publication_notices_reported?.length||item.publication_type_concerns_reported?.length);
@@ -307,7 +312,7 @@
     let busy=false,recorded=false;
     check.addEventListener('change',()=>{button.disabled=busy||recorded||!check.checked;});
     button.addEventListener('click',()=>action(async()=>{
-      if(generation!==expected||(detailGeneration!==null&&sourceGeneration!==detailGeneration)||!check.checked||busy||recorded)return;
+      if(generation!==expected||(detailGeneration!==null&&sourceGeneration!==detailGeneration)||(expectedView!==null&&discoveryView!==expectedView)||!check.checked||busy||recorded)return;
       busy=true;button.disabled=true;
       try {
         const result=await api(`/knowledge/sources/${linked.id}/observations`,{
@@ -378,7 +383,8 @@
             }
           }
         }
-        if(provider==='clinvar')output.appendChild(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+' · Original record and classification review required.'));
+        if(provider==='clinvar')output.appendChild(element('p','Accession reported: '+(item.accession_reported||'Unavailable')+
+          ' · VCV version from EFetch: '+(item.vcv_accession_version_reported||'Not checked')+' · Original record and classification review required.'));
         if(provider==='clinicaltrials')output.appendChild(element('p','Registry-reported status: '+item.overall_status_reported+' · Last update: '+(item.last_update_post_date_reported||'Unavailable')+' · Results reported: '+(typeof item.has_results_reported!=='boolean'?'Unknown':item.has_results_reported?'Yes':'No')));
         output.appendChild(element('p','Observed metadata SHA-256: '+item.metadata_sha256,'meta'));
         comparisonControl(output,provider,item,session,source,detailGeneration);
@@ -387,11 +393,36 @@
       }
     }));
   }
+  function clinvarVersionControl(row,item,expected,view,topic) {
+    const button=element('button','Confirm latest VCV version');button.type='button';
+    const output=element('div');row.append(button,output);
+    button.addEventListener('click',()=>action(async()=>{
+      if(!discoveryEnabled||discoveryBusy||generation!==expected||discoveryView!==view)return;
+      discoveryBusy=true;button.disabled=true;updateDiscoveryControls();output.replaceChildren();
+      try {
+        const data=await api('/knowledge/discovery/clinvar/version-candidate',{discovery_receipt:item.discovery_receipt});
+        if(generation!==expected||discoveryView!==view)return;
+        const candidate=data.records?.[0];
+        if(data.provider!=='clinvar'||data.specialty!==topic||data.observation_only===true||data.clinical_evidence!==false||data.indexed!==false
+            ||data.records?.length!==1||candidate?.id!==item.id||candidate.url!==item.url
+            ||typeof candidate.vcv_accession_version_reported!=='string'||!/^VCV[0-9]{9}\.[1-9][0-9]{0,8}$/.test(candidate.vcv_accession_version_reported)
+            ||candidate.vcv_accession_version_reported.split('.')[0]!=='VCV'+item.id.padStart(9,'0')
+            ||typeof candidate.discovery_receipt!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(candidate.discovery_receipt)
+            ||!Number.isInteger(data.receipt_ttl_seconds)||data.receipt_ttl_seconds<=0)throw new Error('Unexpected ClinVar version response.');
+        output.append(element('h4',candidate.title),element('p','VCV version from EFetch: '+candidate.vcv_accession_version_reported+' · '+data.notice),
+          element('p','Metadata SHA-256: '+candidate.metadata_sha256,'meta'));
+        const bind=element('button','Bind version-confirmed metadata to authorized excerpt');bind.type='button';
+        bind.addEventListener('click',()=>action(async()=>{if(generation===expected&&discoveryView===view)attachCandidate('clinvar',candidate,data.receipt_ttl_seconds);}));
+        output.appendChild(bind);
+        comparisonControl(output,'clinvar',candidate,expected,null,null,view);
+      } finally {discoveryBusy=false;button.disabled=false;updateDiscoveryControls();}
+    }));
+  }
   async function discover() {
     if(!discoveryEnabled || discoveryBusy)return;
     const provider=$('discovery-provider').value, topic=$('discovery-specialty').value;
     if(!discoveryProviders.some(item=>item.id===provider && item.topics.some(entry=>entry.id===topic)))return;
-    const expected=generation;
+    const expected=generation, view=++discoveryView;
     discoveryBusy=true;updateDiscoveryControls();
     $('discovery-results').replaceChildren();
     $('discovery-status').textContent='Retrieving unreviewed public metadata…';
@@ -412,9 +443,10 @@
         if (typeof item.discovery_receipt === 'string' && /^[A-Za-z0-9_-]{43}$/.test(item.discovery_receipt)
             && Number.isInteger(data.receipt_ttl_seconds) && data.receipt_ttl_seconds > 0) {
           const bind = element('button','Bind metadata to authorized excerpt'); bind.type='button';
-          bind.addEventListener('click',()=>action(async()=>{if(generation===expected)attachCandidate(provider,item,data.receipt_ttl_seconds);}));
+          bind.addEventListener('click',()=>action(async()=>{if(generation===expected&&discoveryView===view)attachCandidate(provider,item,data.receipt_ttl_seconds);}));
           row.appendChild(bind);
-          comparisonControl(row,provider,item,expected);
+          comparisonControl(row,provider,item,expected,null,null,view);
+          if(provider==='clinvar')clinvarVersionControl(row,item,expected,view,topic);
         }
         $('discovery-results').append(row);
       }
@@ -439,7 +471,7 @@
     bindForm('source-form', intake); bindForm('search-form', search); bindForm('term-form', saveTerm);
     $('discovery-form').addEventListener('submit',event=>{event.preventDefault();action(discover);});
     $('discovery-provider').addEventListener('change',selectDiscoveryProvider);
-    $('discovery-specialty').addEventListener('change',()=>$('discovery-results').replaceChildren());
+    $('discovery-specialty').addEventListener('change',()=>{discoveryView++;$('discovery-results').replaceChildren();});
     $('clear-provenance').addEventListener('click', clearBinding);
     $('refresh').addEventListener('click', () => action(loadSources));
     const user = await api('/session');

@@ -42,7 +42,7 @@ class TermsBrowserTests(unittest.TestCase):
                             self.assertEqual(context.request.post('/api/dev/login',data={'tenant':'synthetic','username':'doctor','password':password}).status,200)
                             response=context.request.post('/api/dev/knowledge/sources',data={'title':'Synthetic terminology source','url':'https://example.org/browser-terms','content':'Violet calibrator baseline fixture. This is nonclinical synthetic text, not medical evidence.','license_declaration':'Test-owned synthetic fixture only.','permission_attested':True,'org':'Synthetic fixture'})
                             self.assertEqual(response.status,200);source=response.json();self.assertEqual(context.request.post(f"/api/dev/knowledge/sources/{source['id']}/approve",data={}).status,200)
-                            page.goto('/static/knowledge.html');expect(page.locator('#workspace')).to_be_visible();expect(page.locator('#term-source option')).to_have_count(2)
+                            page.goto('/static/knowledge.html');expect(page.locator('#workspace')).to_be_visible();expect(page.locator('#term-source option')).to_have_count(2);expect(page.locator('#discovery-status')).to_contain_text('disabled');expect(page.locator('#discover')).to_be_disabled()
                             page.locator('#term-source').select_option(str(source['id']));page.locator('#term-canonical').fill('violet calibrator');page.locator('#term-aliases').fill('violetwand');page.locator('#term-specialty').fill('Synthetic calibration');page.locator('#term-form button').click();expect(page.locator('#terms')).to_contain_text('pending');expect(page.locator('#term-coverage')).to_contain_text('No active')
                             page.locator('#query').fill('violetwand');page.locator('#search-form button').click();expect(page.locator('#results')).to_contain_text('No approved excerpt matched')
                             page.locator('#terms input[type=checkbox]').check();page.get_by_role('button',name='Review term mapping',exact=True).click();expect(page.locator('#terms')).to_contain_text('active for opt-in search');expect(page.locator('#term-coverage')).to_contain_text('1 active terms')
@@ -56,6 +56,30 @@ class TermsBrowserTests(unittest.TestCase):
                             self.assertEqual(context.request.post(f"/api/dev/knowledge/sources/{source['id']}/revoke",data={}).status,200)
                             page.locator('#refresh').click();expect(page.locator('#terms')).to_contain_text('inactive for search');expect(page.locator('#term-coverage')).to_contain_text('No active')
                             page.locator('#search-form button').click();expect(page.locator('#results')).to_contain_text('No approved excerpt matched');expect(page.locator('#status')).to_contain_text('no_reviewed_alias_match')
+                            # Exercise real Chromium rendering with synthetic registry metadata.
+                            # The backend remains disabled; no public service is contacted.
+                            catalog=context.request.get('/api/dev/knowledge/discovery/catalog').json()
+                            catalog['enabled']=True
+                            page.route('**/api/dev/knowledge/discovery/catalog',lambda route:route.fulfill(json=catalog))
+                            calls=[]
+                            def trial_fixture(route):
+                                calls.append(route.request.post_data_json)
+                                route.fulfill(json={'provider':'clinicaltrials','specialty':'gene_therapy',
+                                    'retrieved_at':'2026-12-31T00:00:00Z','clinical_evidence':False,'indexed':False,
+                                    'notice':'Synthetic registry metadata; not clinical evidence.','excluded':[],
+                                    'records':[{'id':'NCT00000001','title':'Synthetic registry candidate',
+                                    'url':'https://clinicaltrials.gov/study/NCT00000001','overall_status_reported':'UNKNOWN',
+                                    'last_update_post_date_reported':None,'has_results_reported':None,'metadata_sha256':'0'*64}]})
+                            page.route('**/api/dev/knowledge/discovery/clinicaltrials',trial_fixture)
+                            page.reload();expect(page.locator('#discover')).to_be_enabled()
+                            page.locator('#discovery-provider').select_option('clinicaltrials')
+                            page.locator('#discovery-specialty').select_option('gene_therapy')
+                            page.locator('#discover').click()
+                            expect(page.locator('#discovery-results')).to_contain_text('Synthetic registry candidate')
+                            expect(page.locator('#discovery-results')).to_contain_text('Unreviewed metadata candidate')
+                            self.assertEqual(calls,[{'specialty':'gene_therapy','limit':10}])
+                            self.assertEqual(len(context.request.get('/api/dev/knowledge/sources').json()),1)
+                            self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
                             self.assertFalse(errors,errors)
                         finally:browser.close()
                 finally:

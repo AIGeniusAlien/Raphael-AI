@@ -32,30 +32,50 @@ def _params(extra: dict) -> dict:
         p["email"] = NCBI_EMAIL
     return p
 
-async def esearch_pubmed(term: str, retmax: int = 20) -> list[str]:
+async def _esearch(db: str, term: str, retmax: int = 20) -> list[str]:
     if not isinstance(term,str) or not 1<=len(term)<=2000 or type(retmax) is not int or not 1<=retmax<=20:
         raise ValueError('Bounded PubMed query and1–20records required.')
     params = _params({
-        "db": "pubmed",
+        "db": db,
         "term": term,
         "retmode": "json",
         "retmax": str(retmax),
-        "sort": "relevance",
     })
+    if db == 'pubmed':
+        params['sort'] = 'relevance'
     data=await _get_json('esearch.fcgi',params)
-    identifiers=data.get('esearchresult',{}).get('idlist',[])
-    if not isinstance(identifiers,list) or len(identifiers)>retmax or any(not isinstance(item,str) or not item.isascii() or not item.isdigit() or not item or len(item)>12 for item in identifiers) or len(set(identifiers))!=len(identifiers):
-        raise ValueError('Invalid bounded PMID response.')
+    search = data.get('esearchresult')
+    if not isinstance(search, dict) or search.get('ERROR') or data.get('error'):
+        raise ValueError('Invalid NCBI search response.')
+    identifiers=search.get('idlist')
+    if not isinstance(identifiers,list) or len(identifiers)>retmax or any(not isinstance(item,str) or not item.isascii() or not item.isdigit() or not item or item.startswith('0') or len(item)>12 for item in identifiers) or len(set(identifiers))!=len(identifiers):
+        raise ValueError('Invalid bounded NCBI identifier response.')
     return identifiers
 
-async def esummary_pubmed(ids: list[str]) -> dict:
+async def esearch_pubmed(term: str, retmax: int = 20) -> list[str]:
+    return await _esearch("pubmed", term, retmax)
+
+
+async def esearch_clinvar(term: str, retmax: int = 20) -> list[str]:
+    return await _esearch("clinvar", term, retmax)
+
+
+async def _esummary(db: str, ids: list[str]) -> dict:
+    if not isinstance(ids,list) or len(ids)>20 or any(not isinstance(item,str) or not item.isascii() or not item.isdigit() or not item or item.startswith('0') or len(item)>12 for item in ids) or len(set(ids))!=len(ids):
+        raise ValueError('Bounded numeric NCBI identifiers required.')
     if not ids:
         return {}
-    if not isinstance(ids,list) or len(ids)>20 or any(not isinstance(item,str) or not item.isascii() or not item.isdigit() or not item or len(item)>12 for item in ids):
-        raise ValueError('Bounded numeric PubMed identifiers required.')
     params = _params({
-        "db": "pubmed",
+        "db": db,
         "id": ",".join(ids),
         "retmode": "json",
     })
     return await _get_json('esummary.fcgi',params)
+
+
+async def esummary_pubmed(ids: list[str]) -> dict:
+    return await _esummary("pubmed", ids)
+
+
+async def esummary_clinvar(ids: list[str]) -> dict:
+    return await _esummary("clinvar", ids)

@@ -29,6 +29,13 @@
       <div id="results"></div>
       <section id="citation" aria-label="Resolved stored citation"></section>
     </section>
+    <section aria-labelledby="discovery-title">
+      <h2 id="discovery-title">Medical literature and registry discovery</h2>
+      <p>Explore fixed research topics in PubMed, ClinVar and ClinicalTrials.gov. Discovery metadata is not reviewed clinical evidence, no patient data is sent, and results are not automatically indexed.</p>
+      <form id="discovery-form"><label for="discovery-provider">Public source</label><select id="discovery-provider" required disabled></select><label for="discovery-specialty">Fixed medical discipline or research topic</label><select id="discovery-specialty" required disabled></select><button id="discover" type="submit" disabled>Find review candidates</button></form>
+      <p id="discovery-status" role="status" aria-live="polite"></p><div id="discovery-results"></div>
+      <div id="genomics-resources"></div>
+    </section>
     <section aria-labelledby="sources-title">
       <h2 id="sources-title">Source versions and review</h2>
       <p>Reviewing a new version supersedes the previously approved version. Revocation removes it from search and citation resolution while preserving its audit and content history. Source dates are shown without a guideline-currency claim.</p>

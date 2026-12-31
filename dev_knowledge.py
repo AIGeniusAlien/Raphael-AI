@@ -5,16 +5,20 @@ attests permission and reviews the supplied excerpt before it can be retrieved.
 This SQLite FTS5 backend is lexical search, not an embedding or hybrid model.
 """
 
+import asyncio
 import hashlib
 import ipaddress
+import os
+import time
+import threading
 import json
 import re
 from datetime import date, datetime, timezone
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from sqlalchemy import text
 
 from database import execute_sqlite_script
@@ -135,6 +139,12 @@ class SourceIn(BaseModel):
         return value
 
 
+class DiscoveryIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    specialty: str = Field(min_length=1, max_length=100)
+    limit: StrictInt = Field(default=10, ge=1, le=20)
+
+
 class SearchIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=2, max_length=1000)
@@ -223,6 +233,69 @@ def install_knowledge(app, ctx):
     router = APIRouter(prefix="/api/dev/knowledge", tags=["reviewed development evidence"],
                        dependencies=[Depends(ctx.same_origin_json)])
     engine = ctx.engine
+
+    # One in-flight lookup per process, two-second minimum separation. This is
+    # intentionally a bounded development connector, not a distributed scheduler.
+    discovery_lock = threading.Lock()
+    next_discovery = 0.0
+
+    def discovery_enabled():
+        return (os.getenv("RAPHAEL_DEV_SYNTHETIC_ONLY") == "1"
+                and os.getenv("RAPHAEL_ENABLE_PUBLIC_DISCOVERY") == "1")
+
+    @router.get("/discovery/catalog")
+    def discovery_catalog(user=Depends(ctx.clinician)):
+        from pubmed.discovery import catalog, GENOMICS_RESOURCES
+        from pubmed.research_registries import CLINVAR_TOPICS, TRIAL_TOPICS, topics
+        specialties = catalog()
+        return {"specialties": specialties, "resources": GENOMICS_RESOURCES,
+                "providers": [
+                    {"id": "pubmed", "label": "PubMed", "topics": specialties},
+                    {"id": "clinvar", "label": "ClinVar", "topics": topics(CLINVAR_TOPICS)},
+                    {"id": "clinicaltrials", "label": "ClinicalTrials.gov", "topics": topics(TRIAL_TOPICS)},
+                ],
+                "enabled": discovery_enabled(), "clinical_coverage": False}
+
+    @router.post("/discovery/{provider}")
+    async def discover_public(provider: Literal["pubmed", "clinvar", "clinicaltrials"],
+                              body: DiscoveryIn, request: Request, user=Depends(ctx.clinician)):
+        nonlocal next_discovery
+        from pubmed.discovery import discover
+        from pubmed.specialty_catalog import SPECIALTIES
+        from pubmed.research_registries import CLINVAR_TOPICS, TRIAL_TOPICS, discover_clinvar, discover_trials
+        from dev_account import session_active
+        providers = {"pubmed": (SPECIALTIES, discover),
+                     "clinvar": (CLINVAR_TOPICS, discover_clinvar),
+                     "clinicaltrials": (TRIAL_TOPICS, discover_trials)}
+        catalog, lookup = providers[provider]
+        if body.specialty not in catalog:
+            raise HTTPException(422, "Select a catalog topic for this source; free-text queries are not accepted.")
+        if not discovery_enabled():
+            raise HTTPException(503, "Public metadata discovery is disabled in this development environment.")
+        if not discovery_lock.acquire(blocking=False):
+            raise HTTPException(429, "Public discovery is busy; try again later.")
+        try:
+            if time.monotonic() < next_discovery:
+                raise HTTPException(429, "Public discovery cooldown; try again later.")
+            with engine.begin() as c:
+                if not session_active(c, request, user):
+                    raise HTTPException(401, "Session revoked.")
+            try:
+                async with asyncio.timeout(35):
+                    result = await lookup(body.specialty, body.limit)
+            except Exception:
+                raise HTTPException(503, "Public metadata discovery unavailable; no evidence was indexed.") from None
+            finally:
+                next_discovery = time.monotonic() + 2
+            with engine.begin() as c:
+                if not session_active(c, request, user):
+                    raise HTTPException(401, "Session revoked.")
+                if not discovery_enabled():
+                    raise HTTPException(503, "Public metadata discovery was disabled.")
+                ctx.audit(c, user, provider + "_bibliographic_discovery", "evidence_source")
+            return result
+        finally:
+            discovery_lock.release()
 
     @router.get("/sources")
     def sources(user=Depends(ctx.clinician)):

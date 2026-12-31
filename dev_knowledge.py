@@ -24,6 +24,7 @@ from sqlalchemy import text
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256
+from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dev_evidence_sources (
@@ -56,6 +57,19 @@ CREATE TABLE IF NOT EXISTS dev_evidence_discovery (
  snapshot_json TEXT NOT NULL,
  snapshot_sha256 TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS dev_evidence_observations (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ source_id INTEGER NOT NULL REFERENCES dev_evidence_sources(id),
+ version_sha256 TEXT NOT NULL,
+ snapshot_json TEXT NOT NULL,
+ snapshot_sha256 TEXT NOT NULL,
+ observed_at TEXT NOT NULL,
+ outcome TEXT NOT NULL CHECK(outcome IN ('metadata_unchanged','metadata_changed_quarantined')),
+ recorded_by INTEGER NOT NULL REFERENCES dev_users(id),
+ recorded_at TEXT NOT NULL,
+ UNIQUE(source_id,snapshot_sha256)
+);
+CREATE INDEX IF NOT EXISTS dev_evidence_observations_source ON dev_evidence_observations(source_id,id);
 CREATE TABLE IF NOT EXISTS dev_evidence_chunks (
  chunk_id TEXT PRIMARY KEY,
  source_id INTEGER NOT NULL REFERENCES dev_evidence_sources(id),
@@ -152,6 +166,13 @@ class SourceReviewIn(BaseModel):
     provenance_reviewed: StrictBool = False
 
 
+class ObservationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    discovery_receipt: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    confirm_quarantine_if_changed: StrictBool
+
+
 class DiscoveryIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     specialty: str = Field(min_length=1, max_length=100)
@@ -182,21 +203,60 @@ def _provenance(row):
     digest = row["snapshot_sha256"]
     if sha256(snapshot) != digest:
         raise HTTPException(409, "Stored discovery provenance integrity check failed.")
-    return {**json.loads(snapshot), "snapshot_sha256": digest}
+    try:
+        parsed = json.loads(snapshot)
+        if not isinstance(parsed, dict):
+            raise ValueError("Expected an object.")
+    except (ValueError, TypeError):
+        raise HTTPException(409, "Stored discovery provenance integrity check failed.") from None
+    return {**parsed, "snapshot_sha256": digest}
+
+
+# Bound unchanged observations per version; a changed observation can still
+# quarantine a source even when the routine history limit has been reached.
+MAX_UNCHANGED_OBSERVATIONS = 100
+_OBSERVATION_COLUMNS = (",m.observed_at AS last_observed_at,m.outcome AS last_observation_outcome,"
+                        "m.snapshot_json AS last_snapshot_json,m.snapshot_sha256 AS last_snapshot_sha256,"
+                        "m.version_sha256 AS last_version_sha256")
+_OBSERVATION_JOIN = (" LEFT JOIN dev_evidence_observations m ON m.id=(SELECT MAX(o.id) "
+                     "FROM dev_evidence_observations o WHERE o.source_id=s.id)")
 
 
 def _source(c, source_id, tenant):
-    row = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
-                         "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id WHERE s.id=:id AND s.tenant=:t"),
+    row = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
+                         " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
+                         "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
+                         " WHERE s.id=:id AND s.tenant=:t"),
                     {"id": source_id, "t": tenant}).mappings().first()
     if not row:
         raise HTTPException(404, "Source not found.")
     return dict(row)
 
 
+def _monitor_state(source, provenance):
+    if provenance is None:
+        return None
+    try:
+        if source.get("last_observed_at") is not None:
+            snapshot = _provenance({"snapshot_json": source["last_snapshot_json"],
+                                    "snapshot_sha256": source["last_snapshot_sha256"]})
+            expected_outcome, expected_at = compare_observation(provenance, snapshot)
+            if (source["last_version_sha256"] != source["version_sha256"]
+                    or expected_outcome != source["last_observation_outcome"]
+                    or expected_at != source["last_observed_at"]):
+                raise ValueError("Inconsistent observation history.")
+        return monitor_summary(provenance, source.get("last_observed_at"), source.get("last_observation_outcome"))
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored metadata monitoring integrity check failed.") from None
+
+
 def _source_json(source, include_body=True):
-    result = {key: value for key, value in source.items() if key not in {"body", "snapshot_json", "snapshot_sha256"}}
-    result["discovery_provenance"] = _provenance(source)
+    result = {key: value for key, value in source.items() if key not in {
+        "body", "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",
+        "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
+    provenance = _provenance(source)
+    result["discovery_provenance"] = provenance
+    result["metadata_monitor"] = _monitor_state(source, provenance)
     if include_body:
         result["content"] = source["body"]
     result["permission_attested"] = bool(result["permission_attested"])
@@ -225,11 +285,11 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
     match = " OR ".join('"' + token + '"' for token in tokens)
     with engine.connect() as c:
         rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
-                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,bm25(dev_evidence_fts) AS lexical_rank "
-                              "FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
+                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,bm25(dev_evidence_fts) AS lexical_rank" +
+                              _OBSERVATION_COLUMNS + " FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
                               "JOIN dev_evidence_sources s ON s.id=ch.source_id "
-                              "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
-                              "WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
+                              "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" +
+                              _OBSERVATION_JOIN + " WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
                               "ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
                          {"q": match, "t": tenant, "k": top_k}).mappings().all()
     results = []
@@ -239,6 +299,7 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
         words = set(re.findall(r"\b\w{2,64}\b", (row["title"] + " " + row["chunk_body"]).lower()))
         age = (datetime.now(timezone.utc).date() - date.fromisoformat(row["source_date"])).days if row["source_date"] else None
         provenance = _provenance(row)
+        metadata_monitor = _monitor_state(row, provenance)
         results.append({
             "chunk_id": row["chunk_id"], "doc_id": f"local-source:{row['id']}", "title": row["title"],
             "tier": row["tier"], "source_type": row["source_type"], "org": row["org"],
@@ -251,10 +312,31 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
             "reviewed_by": row["reviewed_by_username"], "reviewed_at": row["reviewed_at"],
             "source_age_days": age, "freshness_status": "date_unknown" if age is None else "older_than_two_years" if age > 730 else "dated_within_two_years",
             "review_status": "clinician_reviewed_not_independently_verified",
-            **({"discovery_provenance": provenance} if include_discovery_provenance else {}),
+            **({"discovery_provenance": provenance, "metadata_monitor": metadata_monitor} if include_discovery_provenance else {}),
             "citation_path": f"/api/dev/knowledge/citations/{row['chunk_id']}",
         })
     return results
+
+
+def _withdraw_source(c, source_id):
+    c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)"),
+              {"id": source_id})
+    c.execute(text("UPDATE dev_evidence_sources SET status='revoked' WHERE id=:id"), {"id": source_id})
+
+
+def _observation_json(row):
+    try:
+        snapshot = _provenance(row)
+        if snapshot is None:
+            raise ValueError("Missing observation snapshot.")
+        _, _, observed_at = validated_metadata(snapshot)
+        if observed_at.isoformat() != row["observed_at"]:
+            raise ValueError("Inconsistent observation timestamp.")
+    except (ValueError, TypeError):
+        raise HTTPException(409, "Stored observation integrity check failed.") from None
+    result = {key: value for key, value in row.items() if key != "snapshot_json"}
+    result["snapshot"] = snapshot
+    return result
 
 
 def install_knowledge(app, ctx):
@@ -335,8 +417,10 @@ def install_knowledge(app, ctx):
     @router.get("/sources")
     def sources(user=Depends(ctx.clinician)):
         with engine.begin() as c:
-            rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
-                                  "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id WHERE s.tenant=:t ORDER BY s.id DESC"),
+            rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
+                                  " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
+                                  "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
+                                  " WHERE s.tenant=:t ORDER BY s.id DESC"),
                              {"t": user["tenant"]}).mappings().all()
             ctx.audit(c, user, "list_evidence_sources", "evidence_source")
             return [_source_json(dict(row), include_body=False) for row in rows]
@@ -404,15 +488,34 @@ def install_knowledge(app, ctx):
             current = _source(c, source_id, user["tenant"])
             if current["status"] in {"revoked", "superseded"}:
                 raise HTTPException(409, "Revoked or superseded versions cannot be reapproved; submit a new version.")
-            if current["snapshot_json"] is not None:
-                _provenance(current)
+            provenance = _provenance(current)
+            if provenance is not None:
+                _monitor_state(current, provenance)
                 if (body is None or body.version_sha256 != current["version_sha256"]
                         or body.provenance_reviewed is not True):
                     raise HTTPException(409, "Review the exact excerpt, permission and discovery snapshot first.")
-                newer = c.execute(text("SELECT 1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version>:v AND status IN ('approved','superseded','revoked') LIMIT 1"),
-                                  {"t": user["tenant"], "u": current["url"], "v": current["version"]}).scalar()
-                if newer:
-                    raise HTTPException(409, "A newer version has been reviewed or revoked; submit a new version.")
+            newer = c.execute(text("SELECT 1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version>:v AND status IN ('approved','superseded','revoked') LIMIT 1"),
+                              {"t": user["tenant"], "u": current["url"], "v": current["version"]}).scalar()
+            if newer:
+                raise HTTPException(409, "A newer version has been reviewed or revoked; submit a new version.")
+            # Do not let an older receipt or an unlinked manual excerpt bypass
+            # a recorded metadata-change quarantine for the same canonical URL.
+            quarantined = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
+                                         "JOIN dev_evidence_sources s ON s.id=o.source_id "
+                                         "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined' "
+                                         "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
+                                    {"t": user["tenant"], "u": current["url"]}).mappings().first()
+            if quarantined:
+                latest = _observation_json(quarantined)["snapshot"]
+                if provenance is None:
+                    raise HTTPException(409, "A recorded metadata change requires a new discovery-linked source version.")
+                try:
+                    identity, digest, observed = validated_metadata(provenance)
+                    last_identity, last_digest, last_observed = validated_metadata(latest)
+                    if identity != last_identity or observed < last_observed or (observed == last_observed and digest != last_digest):
+                        raise ValueError("Older or conflicting registry metadata.")
+                except (ValueError, TypeError):
+                    raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
             c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT ch.chunk_id FROM dev_evidence_chunks ch "
                            "JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.url=:u)"),
                       {"t": user["tenant"], "u": current["url"]})
@@ -426,15 +529,98 @@ def install_knowledge(app, ctx):
             return _source_json(_source(c, source_id, user["tenant"]))
 
     @router.post("/sources/{source_id}/revoke")
-    def revoke(source_id: int, user=Depends(ctx.clinician)):
+    def revoke(source_id: int, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
-            _source(c, source_id, user["tenant"])
-            c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)"),
-                      {"id": source_id})
-            c.execute(text("UPDATE dev_evidence_sources SET status='revoked' WHERE id=:id"), {"id": source_id})
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            current = _source(c, source_id, user["tenant"])
+            _withdraw_source(c, source_id)
             ctx.audit(c, user, "revoke_evidence_source", "evidence_source", source_id)
-            return _source_json(_source(c, source_id, user["tenant"]))
+            try:
+                return _source_json(_source(c, source_id, user["tenant"]))
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                # An integrity failure must not make a source impossible to withdraw.
+                return {"id": source_id, "status": "revoked", "version_sha256": current["version_sha256"],
+                        "verification_notice": "Source revoked; stored provenance requires integrity review."}
+
+    @router.get("/sources/{source_id}/observations")
+    def observations(source_id: int, user=Depends(ctx.clinician)):
+        with engine.begin() as c:
+            current = _source(c, source_id, user["tenant"])
+            rows = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
+                                  "JOIN dev_users u ON u.id=o.recorded_by WHERE o.source_id=:s ORDER BY o.id DESC LIMIT 20"),
+                             {"s": source_id}).mappings().all()
+            count = c.execute(text("SELECT count(*) FROM dev_evidence_observations WHERE source_id=:s"),
+                              {"s": source_id}).scalar()
+            original = _provenance(current)
+            items = []
+            for row in rows:
+                item = _observation_json(row)
+                try:
+                    expected, observed_at = compare_observation(original, item["snapshot"])
+                    if (row["version_sha256"] != current["version_sha256"] or expected != row["outcome"]
+                            or observed_at != row["observed_at"]):
+                        raise ValueError("Inconsistent observation history.")
+                except (ValueError, TypeError):
+                    raise HTTPException(409, "Stored observation integrity check failed.") from None
+                items.append(item)
+            return {"source_id": source_id, "version_sha256": current["version_sha256"],
+                    "count": count, "observations": items,
+                    "notice": "Metadata observations only; no clinical currency or retraction finding."}
+
+    @router.post("/sources/{source_id}/observations")
+    def observe(source_id: int, body: ObservationIn, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
+        if body.confirm_quarantine_if_changed is not True:
+            raise HTTPException(422, "Explicitly confirm quarantine if metadata has changed.")
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            current = _source(c, source_id, user["tenant"])
+            if current["version_sha256"] != body.version_sha256 or current["snapshot_json"] is None:
+                raise HTTPException(409, "Select the exact discovery-linked source version.")
+            original = _provenance(current)
+            _monitor_state(current, original)
+            try:
+                snapshot = receipts.resolve(body.discovery_receipt, receipt_scope(request, user), current["url"])
+                candidate = json.loads(snapshot)
+            except (ValueError, TypeError):
+                raise HTTPException(409, "Discovery receipt expired, unavailable or mismatched; repeat discovery.") from None
+            digest = sha256(snapshot)
+            existing = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
+                                      "JOIN dev_users u ON u.id=o.recorded_by WHERE o.source_id=:s AND o.snapshot_sha256=:h"),
+                                 {"s": source_id, "h": digest}).mappings().first()
+            if existing:
+                return {"source_id": source_id, "status": current["status"],
+                        "observation": _observation_json(existing), "deduplicated": True}
+            if current["status"] != "approved":
+                raise HTTPException(409, "Only an approved source version can receive a new observation.")
+            try:
+                outcome, observed_at = compare_observation(original, candidate, current["last_observed_at"])
+            except (ValueError, TypeError):
+                raise HTTPException(409, "Use a newer matching metadata observation; no source was changed.") from None
+            count = c.execute(text("SELECT count(*) FROM dev_evidence_observations WHERE source_id=:s"),
+                              {"s": source_id}).scalar()
+            if count >= MAX_UNCHANGED_OBSERVATIONS and outcome == "metadata_unchanged":
+                raise HTTPException(409, "Routine observation history is full; review a new source version.")
+            row = c.execute(text("INSERT INTO dev_evidence_observations(source_id,version_sha256,snapshot_json,snapshot_sha256,"
+                                 "observed_at,outcome,recorded_by,recorded_at) VALUES(:s,:v,:j,:h,:o,:r,:u,:at)"),
+                            {"s": source_id, "v": current["version_sha256"], "j": snapshot, "h": digest,
+                             "o": observed_at, "r": outcome, "u": user["id"], "at": _now()})
+            observation_id = row.lastrowid
+            if outcome == "metadata_changed_quarantined":
+                _withdraw_source(c, source_id)
+            ctx.audit(c, user, outcome, "evidence_source", source_id)
+            recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
+                                      "JOIN dev_users u ON u.id=o.recorded_by WHERE o.id=:id"),
+                                 {"id": observation_id}).mappings().one()
+            return {"source_id": source_id, "status": "revoked" if outcome == "metadata_changed_quarantined" else current["status"],
+                    "observation": _observation_json(recorded), "deduplicated": False}
 
     @router.post("/search")
     def search(body: SearchIn, user=Depends(ctx.clinician)):
@@ -450,15 +636,21 @@ def install_knowledge(app, ctx):
     def citation(chunk_id: str, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             row = c.execute(text("SELECT ch.*,s.url,s.title,s.version,s.content_sha256,s.version_sha256,s.reviewed_at,"
-                                 "s.license_declaration,u.username AS reviewed_by,d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_chunks ch "
-                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
-                                 "WHERE ch.chunk_id=:id AND s.tenant=:t AND s.status='approved'"),
+                                 "s.license_declaration,u.username AS reviewed_by,d.snapshot_json,d.snapshot_sha256" +
+                                 _OBSERVATION_COLUMNS + " FROM dev_evidence_chunks ch "
+                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id JOIN dev_users u ON u.id=s.reviewed_by "
+                                 "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
+                                 " WHERE ch.chunk_id=:id AND s.tenant=:t AND s.status='approved'"),
                             {"id": chunk_id, "t": user["tenant"]}).mappings().first()
             if not row:
                 raise HTTPException(404, "Approved citation not found.")
             ctx.audit(c, user, "resolve_evidence_citation", "evidence_source", row["source_id"])
-            result = {key: value for key, value in row.items() if key not in {"snapshot_json", "snapshot_sha256"}}
-            return dict(result, discovery_provenance=_provenance(row), review_status="clinician_reviewed_not_independently_verified")
+            result = {key: value for key, value in row.items() if key not in {
+                "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",
+                "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
+            provenance = _provenance(row)
+            return dict(result, discovery_provenance=provenance, metadata_monitor=_monitor_state(row, provenance),
+                        review_status="clinician_reviewed_not_independently_verified")
 
     @router.get("/status")
     def status(user=Depends(ctx.clinician)):

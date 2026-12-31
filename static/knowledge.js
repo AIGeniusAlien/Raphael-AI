@@ -209,24 +209,33 @@
       }
     }
     renderConcernHold(holder,source,expected,session);
+    const requirement=source.clinvar_version_requirement;
+    if(requirement?.requires_version_provenance){
+      holder.appendChild(element('p','Reviewed or confirmed ClinVar metadata requires EFetch version provenance at or after '+requirement.minimum_metadata_observed_at+'. This applies to recognized variation URLs, not clinical validity.','warning'));
+      if(requirement.canonical_clinvar_url!==source.url)holder.appendChild(sourceLink(requirement.canonical_clinvar_url));
+      if(requirement.approval_blocked)holder.appendChild(element('p','Ordinary approval is blocked for this source version. Submit a new authorized excerpt with current version-confirmed discovery at the canonical URL.','warning'));
+    }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
-    if (!source.safety_hold?.hold_active) {
+    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked) {
       const label = element('label', undefined, 'checkbox');
       const checked = document.createElement('input'); checked.type = 'checkbox';
       label.appendChild(checked);
       label.appendChild(element('span', 'I reviewed this supplied excerpt, its permission declaration and any attached discovery snapshot against the original source. Approval is a clinician attestation, not independent verification.'));
+      if(source.discovery_provenance?.provider==='clinvar'&&source.discovery_provenance.record.vcv_accession_version_reported)
+        label.appendChild(element('span',' This review also withdraws approved manual aliases of the same recognized ClinVar variation.'));
       holder.appendChild(label);
       const approve = element('button', 'Approve this version for local retrieval'); approve.type = 'button';
       approve.disabled = true;
       checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
       approve.addEventListener('click', () => action(async () => {
         if (sourceGeneration !== expected || generation !== session || !checked.checked) return;
-        await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
+        const result=await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
           {version_sha256:source.version_sha256, provenance_reviewed:true} : {});
         if (generation !== session || sourceGeneration !== expected) return;
+        if(result.identity_alias_withdrawals){$('results').replaceChildren();$('citation').replaceChildren();}
         await loadSources(); await showSource(id);
-        status('Version explicitly reviewed for local retrieval. No legal or clinical certification is implied.');
+        status('Version explicitly reviewed for local retrieval. No legal or clinical certification is implied.'+(result.identity_alias_withdrawals?' '+result.identity_alias_withdrawals+' additional approved versions withdrawn.':''));
       }));
       holder.appendChild(approve);
     }
@@ -367,13 +376,14 @@
     const oldHash=linked.discovery_provenance.record.metadata_sha256;
     const changed=oldHash!==item.metadata_sha256;
     const safetyConcern=provider==='pubmed'&&!!(item.linked_publication_notices_reported?.length||item.publication_type_concerns_reported?.length);
+    const versionConcern=provider==='clinvar'&&!!item.vcv_accession_version_reported;
     const block=element('section');
     block.appendChild(element('h4','Compare with approved source version '+linked.version));
     block.appendChild(element('p',(changed?'Metadata fingerprint changed.':'Metadata fingerprint matches.')+
       ' This is not a content, rights, clinical currency or retraction finding.'));
     block.appendChild(element('p','Stored metadata SHA-256: '+oldHash,'meta'));
     const label=element('label',undefined,'checkbox'),check=element('input');check.type='checkbox';
-    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern also withdraws approved versions of the same PMID at recognized PubMed URLs and blocks ordinary reapproval.':'A new reviewed excerpt is required.')));
+    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern also withdraws approved versions of the same PMID at recognized PubMed URLs and blocks ordinary reapproval.':versionConcern?'A confirmed changed ClinVar version observation also withdraws approved aliases of the same recognized variation and requires version-confirmed replacement.':'A new reviewed excerpt is required.')));
     block.appendChild(label);
     const button=element('button','Record metadata comparison');button.type='button';button.disabled=true;
     let busy=false,recorded=false;
@@ -392,7 +402,7 @@
         await loadSources();
         if(generation!==expected)return;
         status(result.observation.outcome==='metadata_changed_quarantined'
-          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval across recognized PubMed URLs. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':'Submit and review a new authorized excerpt.')
+          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval across recognized PubMed URLs. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':versionConcern?'Submit a new version-confirmed authorized excerpt. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':'Submit and review a new authorized excerpt.')
           : result.status!=='approved'
             ? 'Metadata comparison already recorded; this source is no longer approved for active retrieval.'
             : 'Metadata comparison recorded. Matching metadata does not establish content currency or clinical validity.');

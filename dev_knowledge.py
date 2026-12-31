@@ -24,7 +24,7 @@ from sqlalchemy import text
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
-from pubmed.source_identity import pubmed_record_identity
+from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
@@ -107,6 +107,7 @@ def init_knowledge_schema(engine):
         from medical_terms import init_terms
         init_terms(c)
         _reconcile_pubmed_alias_holds(c)
+        _reconcile_clinvar_alias_requirements(c)
 
 
 def _now():
@@ -461,6 +462,111 @@ def _reconcile_pubmed_alias_holds(c):
             approved_keys.discard((row["tenant"], identity))
 
 
+def _clinvar_version_floor(c, tenant, url):
+    """Return (canonical URL, newest reviewed/confirmed enriched timestamp, hashes).
+
+    Only canonical receipt-bound history establishes a requirement. Pending
+    discovery, manual assertions and unconfirmed comparisons do not. Preserve
+    exact record, snapshot and observation lineage; don't compare VCV numbers
+    as if they established clinical correctness.
+    """
+    canonical = clinvar_record_identity(url)
+    if canonical is None:
+        return None, None, set()
+    floor = None
+    fingerprints = set()
+
+    def include(snapshot):
+        nonlocal floor, fingerprints
+        identity, digest, at = validated_metadata(snapshot)
+        if identity[0] != "clinvar" or identity[2] != canonical:
+            raise ValueError("Unexpected ClinVar snapshot identity.")
+        if not snapshot["record"].get("vcv_accession_version_reported"):
+            return
+        if floor is None or at > floor:
+            floor, fingerprints = at, {digest}
+        elif at == floor:
+            fingerprints.add(digest)
+
+    try:
+        rows = c.execute(text(
+            "SELECT s.id,s.version_sha256,s.status,d.snapshot_json,d.snapshot_sha256 "
+            "FROM dev_evidence_sources s JOIN dev_evidence_discovery d ON d.source_id=s.id "
+            "WHERE s.tenant=:t AND s.url=:u AND s.reviewed_at IS NOT NULL"),
+            {"t": tenant, "u": canonical}).mappings().all()
+        for row in rows:
+            original = _provenance(row)
+            include(original)
+            observations = c.execute(text(
+                "SELECT * FROM dev_evidence_observations WHERE source_id=:s "
+                "AND outcome='metadata_changed_quarantined'"),
+                {"s": row["id"]}).mappings()
+            for observation in observations:
+                candidate = _observation_json(observation)["snapshot"]
+                if (row["status"] != "revoked" or observation["version_sha256"] != row["version_sha256"]
+                        or compare_observation(original, candidate) !=
+                        ("metadata_changed_quarantined", observation["observed_at"])):
+                    raise ValueError("Invalid ClinVar quarantine lineage.")
+                include(candidate)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored ClinVar version lineage requires integrity review.") from None
+    return canonical, floor, fingerprints
+
+
+def _clinvar_version_requirement(c, current, provenance):
+    canonical, floor, hashes = _clinvar_version_floor(c, current["tenant"], current["url"])
+    if canonical is None:
+        return None
+    blocked = False
+    if floor is not None:
+        if (current["url"] != canonical or not provenance
+                or not provenance["record"].get("vcv_accession_version_reported")):
+            blocked = True
+        else:
+            try:
+                identity, digest, at = validated_metadata(provenance)
+                blocked = (identity[2] != canonical or at < floor or
+                           (at == floor and hashes != {digest}))
+            except (ValueError, TypeError, KeyError):
+                blocked = True
+    return {"canonical_clinvar_url": canonical, "requires_version_provenance": floor is not None,
+            "minimum_metadata_observed_at": floor.isoformat() if floor is not None else None,
+            "approval_blocked": blocked}
+
+
+def _withdraw_clinvar_aliases(c, tenant, canonical, *, actor_id=None, reconciled=False):
+    """Withdraw approved noncanonical aliases; exact canonical approval is unchanged."""
+    if canonical is None or clinvar_record_identity(canonical) != canonical:
+        raise ValueError("Canonical ClinVar identity required.")
+    rows = c.execute(text(
+        "SELECT id,url FROM dev_evidence_sources WHERE tenant=:t AND status='approved' AND url!=:u"),
+        {"t": tenant, "u": canonical}).mappings().all()
+    count = 0
+    for row in rows:
+        if clinvar_record_identity(row["url"]) != canonical:
+            continue
+        _withdraw_source(c, row["id"])
+        c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+                       "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
+                  {"t": tenant, "a": actor_id, "e": "clinvar_identity_version_reconciled" if reconciled
+                   else "clinvar_identity_version_withdrawal", "id": row["id"], "at": _now()})
+        count += 1
+    return count
+
+
+def _reconcile_clinvar_alias_requirements(c):
+    """Apply pre-upgrade reviewed/confirmed enriched history without new reviews."""
+    keys = set()
+    for row in c.execute(text("SELECT tenant,url FROM dev_evidence_sources WHERE status='approved'")).mappings():
+        canonical = clinvar_record_identity(row["url"])
+        if canonical is not None and canonical != row["url"]:
+            keys.add((row["tenant"], canonical))
+    for tenant, canonical in keys:
+        _, floor, _ = _clinvar_version_floor(c, tenant, canonical)
+        if floor is not None:
+            _withdraw_clinvar_aliases(c, tenant, canonical, reconciled=True)
+
+
 def _concern_reviews(c, concern, tenant):
     rows = c.execute(text(
         "SELECT v.*,u.username AS reviewed_by_username,u.tenant AS reviewer_tenant FROM dev_evidence_concern_reviews v "
@@ -769,6 +875,7 @@ def install_knowledge(app, ctx):
             current = _source(c, source_id, user["tenant"])
             result = _source_json(current)
             result["safety_hold"] = _safety_hold(c, current, user)
+            result["clinvar_version_requirement"] = _clinvar_version_requirement(c, current, _provenance(current))
             ctx.audit(c, user, "read_evidence_source", "evidence_source", source_id)
             return result
 
@@ -792,19 +899,9 @@ def install_knowledge(app, ctx):
                               {"t": user["tenant"], "u": current["url"], "v": current["version"]}).scalar()
             if newer:
                 raise HTTPException(409, "A newer version has been reviewed or revoked; submit a new version.")
-            if current["url"].startswith("https://www.ncbi.nlm.nih.gov/clinvar/variation/"):
-                # Never silently downgrade previously reviewed VCV provenance.
-                historical = c.execute(text("SELECT d.snapshot_json,d.snapshot_sha256 FROM dev_evidence_sources s "
-                                            "JOIN dev_evidence_discovery d ON d.source_id=s.id "
-                                            "WHERE s.tenant=:t AND s.url=:u AND s.reviewed_at IS NOT NULL AND s.id!=:id"),
-                                       {"t": user["tenant"], "u": current["url"], "id": source_id}).mappings()
-                for row in historical:
-                    previous = _provenance(row)
-                    if previous["record"].get("vcv_accession_version_reported"):
-                        if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
-                            raise HTTPException(409, "Previously reviewed ClinVar versions require EFetch version provenance.")
-                        if validated_metadata(provenance)[2] < validated_metadata(previous)[2]:
-                            raise HTTPException(409, "Use ClinVar version metadata at or after the previous reviewed snapshot.")
+            requirement = _clinvar_version_requirement(c, current, provenance)
+            if requirement and requirement["approval_blocked"]:
+                raise HTTPException(409, "Reviewed or quarantined ClinVar metadata requires current EFetch version provenance at the exact canonical URL.")
             # A positive concern follows the recognized PubMed record identity,
             # independently of the exact URL's immutable version history.
             if _pubmed_concerns(c, user["tenant"], current["url"]):
@@ -840,7 +937,12 @@ def install_knowledge(app, ctx):
             c.execute(text("INSERT INTO dev_evidence_fts(chunk_id,title,body) SELECT chunk_id,:title,body "
                            "FROM dev_evidence_chunks WHERE source_id=:id"), {"title": current["title"], "id": source_id})
             ctx.audit(c, user, "approve_evidence_source", "evidence_source", source_id)
-            return _source_json(_source(c, source_id, user["tenant"]))
+            alias_withdrawals = 0
+            if provenance and provenance["provider"] == "clinvar" and provenance["record"].get("vcv_accession_version_reported"):
+                alias_withdrawals = _withdraw_clinvar_aliases(c, user["tenant"], current["url"], actor_id=user["id"])
+            result = _source_json(_source(c, source_id, user["tenant"]))
+            result["identity_alias_withdrawals"] = alias_withdrawals
+            return result
 
     @router.post("/sources/{source_id}/concerns/{observation_id}/reviews")
     def review_concern(source_id: int, observation_id: int, body: ConcernReviewIn,
@@ -972,6 +1074,9 @@ def install_knowledge(app, ctx):
                 _withdraw_source(c, source_id)
                 if candidate["provider"] == "pubmed" and publication_safety_concern(candidate["record"]):
                     alias_withdrawals = _withdraw_pubmed_aliases(
+                        c, user["tenant"], current["url"], actor_id=user["id"])
+                elif candidate["provider"] == "clinvar" and candidate["record"].get("vcv_accession_version_reported"):
+                    alias_withdrawals = _withdraw_clinvar_aliases(
                         c, user["tenant"], current["url"], actor_id=user["id"])
             ctx.audit(c, user, outcome, "evidence_source", source_id)
             recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "

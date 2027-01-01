@@ -22,6 +22,64 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("Gene therapy / genome editing research", labels)
         self.assertTrue(all(item["coverage"] == "discovery_target_not_clinically_validated" for item in catalog()))
 
+    def test_trials_catalog_covers_founder_disciplines_without_clinical_claims(self):
+        topics = registries.TRIAL_TOPICS
+        labels = {label.removesuffix(" research") for label, _ in topics.values()}
+        self.assertTrue({t["source_label"] for t in audit()["specialty_targets"]} <= labels)
+        self.assertEqual(len(topics), 60)
+        self.assertEqual(topics["gene_therapy"][1], '"gene therapy"')
+        self.assertEqual(topics["gene_editing"][1], '"gene editing"')
+        self.assertEqual(topics["base_editing"][1], '"base editing"')
+        self.assertEqual(topics["genomic_medicine"][1], '"genomic medicine"')
+        self.assertEqual(topics["psychology_and_behavioral_health"][1],
+                         '"behavioral health" OR "clinical psychology"')
+        for topic, (_, query) in topics.items():
+            with self.subTest(topic=topic), patch.object(registries, "_trial_json",
+                    new=AsyncMock(return_value={"studies": []})) as request:
+                result = asyncio.run(registries.discover_trials(topic, 2))
+                request.assert_awaited_once_with(query, 2)
+                self.assertEqual(result["specialty"], topic)
+                self.assertEqual(result["query"], query)
+                self.assertEqual(result["records"], [])
+                self.assertFalse(result["clinical_evidence"])
+                self.assertFalse(result["indexed"])
+
+    def test_clinvar_expanded_fixed_gene_search_preserves_metadata_only_contract(self):
+        self.assertEqual(len(registries.CLINVAR_TOPICS), 12)
+        for topic in ("brca1","cftr","hbb","pah","brca2","ldlr","myh7",
+                      "mlh1","msh2","smn1","gaa","f8"):
+            with self.subTest(topic=topic), patch.object(registries, "esearch_clinvar",
+                    new=AsyncMock(return_value=["123"])) as search, patch.object(
+                    registries, "esummary_clinvar", new=AsyncMock(return_value={"result":{
+                        "123":{"uid":"123","title":"Synthetic metadata",
+                               "accession":"VCV000000123.2","clinical_significance":"not imported"}}})) as summary:
+                result=asyncio.run(registries.discover_clinvar(topic, 1))
+                search.assert_awaited_once_with(topic.upper()+"[gene]", retmax=1)
+                summary.assert_awaited_once_with(["123"])
+                self.assertEqual(result["specialty"],topic)
+                self.assertFalse(result["indexed"])
+                self.assertFalse(result["clinical_evidence"])
+                self.assertEqual(result["records"][0]["review_status"], "not_assessed")
+                self.assertNotIn("clinical_significance", result["records"][0])
+                self.assert_fingerprint(result["records"][0])
+
+    def test_expanded_topics_support_exact_registry_observation_not_intake(self):
+        study={"protocolSection":{"identificationModule":{"nctId":"NCT00000001",
+            "briefTitle":"Synthetic study"},"statusModule":{"overallStatus":"UNKNOWN"}}}
+        with patch.object(registries,"_trial_exact_json",new=AsyncMock(return_value=study)) as exact:
+            result=asyncio.run(registries.recheck_trials("NCT00000001","cardiology"))
+            exact.assert_awaited_once_with("NCT00000001")
+            self.assertEqual(result["specialty"],"cardiology")
+            self.assertIn("Observation only",result["notice"])
+            self.assertFalse(result["indexed"])
+        with patch.object(registries,"esummary_clinvar",new=AsyncMock(return_value={"result":{
+                "123":{"uid":"123","title":"Synthetic variant","accession":"VCV000000123"}}})) as exact:
+            result=asyncio.run(registries.recheck_clinvar("123","ldlr"))
+            exact.assert_awaited_once_with(["123"])
+            self.assertEqual(result["specialty"],"ldlr")
+            self.assertIn("Observation only",result["notice"])
+            self.assertFalse(result["clinical_evidence"])
+
     def test_pubmed_correspondence_and_retraction_filter(self):
         response = {"result": {
             "1": {"uid": "1", "title": "Synthetic bibliography", "pubtype": ["Review"], "pubdate": "2025"},

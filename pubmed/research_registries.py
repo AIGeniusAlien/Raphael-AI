@@ -9,19 +9,43 @@ import httpx
 from pubmed.client import esearch_clinvar, esummary_clinvar, efetch_clinvar_xml
 from pubmed.clinvar_version import expected_accession, version_reported
 from pubmed.provenance import candidate_url
+from pubmed.specialty_catalog import SPECIALTIES
 
 CLINVAR_TOPICS = {
     "brca1": ("BRCA1 registry research", "BRCA1[gene]"),
     "cftr": ("CFTR registry research", "CFTR[gene]"),
     "hbb": ("HBB registry research", "HBB[gene]"),
     "pah": ("PAH registry research", "PAH[gene]"),
+    "brca2": ("BRCA2 registry research", "BRCA2[gene]"),
+    "ldlr": ("LDLR registry research", "LDLR[gene]"),
+    "myh7": ("MYH7 registry research", "MYH7[gene]"),
+    "mlh1": ("MLH1 registry research", "MLH1[gene]"),
+    "msh2": ("MSH2 registry research", "MSH2[gene]"),
+    "smn1": ("SMN1 registry research", "SMN1[gene]"),
+    "gaa": ("GAA registry research", "GAA[gene]"),
+    "f8": ("F8 registry research", "F8[gene]"),
 }
 TRIAL_TOPICS = {
     "gene_therapy": ("Gene therapy research", '"gene therapy"'),
     "gene_editing": ("Gene editing research", '"gene editing"'),
     "base_editing": ("Base editing research", '"base editing"'),
     "genomic_medicine": ("Genomic medicine research", '"genomic medicine"'),
+    "prime_editing": ("Prime editing research", '"prime editing"'),
+    "cell_therapy": ("Cell therapy research", '"cell therapy"'),
+    "pharmacogenomics": ("Pharmacogenomics research", '"pharmacogenomics" OR "pharmacogenetics"'),
+    "variant_interpretation": ("Variant interpretation research", '"genetic variant interpretation"'),
 }
+# The stable founder discipline IDs are shared across search providers, not
+# evidence relevance labels. Quote each fixed catalog phrase separately; never
+# accept patient identifiers, custom filters, free text or dynamically sourced
+# query terms. Existing registry topic IDs/queries above remain unchanged.
+_GENOMIC_PUBMED_ONLY = frozenset({"genomic_medicine", "variant_interpretation",
+                                "gene_therapy_research", "pharmacogenomics"})
+for _topic, (_label, _terms) in SPECIALTIES.items():
+    if _topic not in _GENOMIC_PUBMED_ONLY:
+        TRIAL_TOPICS[_topic] = (_label + " research", " OR ".join(
+            '"' + phrase + '"' for phrase in _terms.split(" OR ")))
+
 CLINVAR_NOTICE = ("ClinVar registry metadata only. Variant identities and classifications require "
                   "review of the original versioned record and submissions; conflicts may exist. "
                   "No patient-specific interpretation, evidence approval or indexing.")

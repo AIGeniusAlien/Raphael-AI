@@ -58,9 +58,36 @@ class DiscoveryInventoryAPITests(unittest.TestCase):
             self.assertEqual(response.json()["discovery_scope"], {"provider": provider, "topic": topic})
         return response.json()["results"]
 
+    def test_new_registry_topics_remain_pending_until_exact_review_and_are_scoped(self):
+        for provider, topic, identifier, other, fields in (
+            ("clinicaltrials", "cardiology", "NCT00000001", "gene_therapy", {}),
+            ("clinicaltrials", "prime_editing", "NCT00000002", "base_editing", {}),
+            ("clinvar", "brca2", "123", "brca1",
+             {"accession_reported":"VCV000000123", "vcv_accession_version_reported":"VCV000000123.2"}),
+        ):
+            with self.subTest(provider=provider, topic=topic):
+                candidate=self.candidate(provider, topic, identifier, **fields)
+                self.assertEqual(self.counts(provider, topic)["pending"], 0)
+                source=self.intake(candidate)
+                self.assertEqual(self.counts(provider, topic)["pending"], 1)
+                self.assertEqual(self.search(provider, topic), [])
+                failed=self.client.post(f"{ROOT}/sources/{source['id']}/approve",
+                                        json={"version_sha256":"0"*64,"provenance_reviewed":True})
+                self.assertEqual(failed.status_code,409)
+                self.approve(source).raise_for_status()
+                hits=self.search(provider, topic)
+                self.assertEqual([h["source_id"] for h in hits], [source["id"]])
+                self.assertEqual(self.search(provider, other), [])
+                self.assertEqual(self.counts(provider, topic)["approved"], 1)
+                self.assertEqual(self.client.get(hits[0]["citation_path"]).status_code,200)
+                self.client.post(f"{ROOT}/sources/{source['id']}/revoke",json={}).raise_for_status()
+                self.assertEqual(self.counts(provider, topic)["revoked"], 1)
+                self.assertEqual(self.search(provider, topic), [])
+                self.assertEqual(self.client.get(hits[0]["citation_path"]).status_code,404)
+
     def test_inventory_zero_manual_pending_approval_supersession_and_revocation(self):
         empty = self.inventory()
-        self.assertEqual(sum(len(p["topics"]) for p in empty["providers"]), 64)
+        self.assertEqual(sum(len(p["topics"]) for p in empty["providers"]), 128)
         self.assertEqual(empty["manual_source_versions_by_status"]["approved"], 0)
         manual = self.intake({"url": "https://example.org/synthetic"}, linked=False)
         self.approve(manual).raise_for_status()

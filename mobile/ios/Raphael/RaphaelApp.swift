@@ -85,10 +85,16 @@ struct PatientApplication: View {
                 if session.loading {
                     ProgressView("Loading secure workspace").padding(8)
                 }
+                if session.recoveringWorkspace && !session.workspaceNeedsRecovery {
+                    ProgressView("Opening a fresh private browser").padding(8)
+                        .accessibilityIdentifier("native-recovery-progress")
+                }
                 if let problem = session.problem {
                     VStack(spacing: 8) {
                         Text(problem).font(.callout).accessibilityAddTraits(.updatesFrequently).accessibilityIdentifier("native-workspace-problem")
-                        Button("Retry this section") { session.retry() }
+                        if !session.workspaceNeedsRecovery && !session.recoveringWorkspace {
+                            Button("Retry this section") { session.retry() }
+                        }
                     }
                     .padding().frame(maxWidth: .infinity).background(Color.orange.opacity(0.15))
                 }
@@ -100,18 +106,24 @@ struct PatientApplication: View {
                             .font(.headline)
                         Text("The protected browser session stopped. Patient information is hidden. You can verify the session and reopen the workspace. Unsaved edits may be lost.")
                             .multilineTextAlignment(.center)
-                        Button("Verify session and recover workspace") { session.retry() }
-                            .disabled(session.authenticating)
+                        if session.recoveringWorkspace {
+                            ProgressView("Verifying secure session")
+                                .accessibilityIdentifier("native-recovery-progress")
+                        } else {
+                            Button("Verify session and recover workspace") { session.retry() }
+                                .accessibilityIdentifier("native-verify-recover")
+                                .disabled(session.authenticating)
+                        }
                     }
                     .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .accessibilityIdentifier("native-workspace-recovery")
                     .privacySensitive()
                 } else {
                     PatientWebView(webView: session.webView)
                         .id(ObjectIdentifier(session.webView))
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .accessibilityHidden(session.authenticating)
+                        .accessibilityHidden(session.authenticating || session.recoveringWorkspace)
+                        .allowsHitTesting(!session.authenticating && !session.recoveringWorkspace)
                         .accessibilityIdentifier("patient-web-workspace")
                 }
             }

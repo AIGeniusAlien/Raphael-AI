@@ -157,7 +157,7 @@ jobs:
         run: python3 mobile/scripts/authenticated_ci.py cleanup
       - name: Publish native test counts
         if: always()
-        run: python3 .github/scripts/native_test_summary.py --require development:28 --require consumer_candidate:1
+        run: python3 .github/scripts/native_test_summary.py --require development:31 --require consumer_candidate:1
       - name: Export actual simulator screenshots
         if: always()
         run: python3 .github/scripts/native_screenshots.py

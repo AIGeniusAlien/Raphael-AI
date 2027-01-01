@@ -22,6 +22,11 @@
       <form id="search-form">
         <label for="query">Search text</label>
         <input id="query" required minlength="2" maxlength="1000">
+        <label for="scope-provider">Original discovery provider (optional)</label>
+        <select id="scope-provider" disabled><option value="">All approved excerpts</option></select>
+        <label for="scope-topic">Original discovery topic</label>
+        <select id="scope-topic" disabled><option value="">Choose a provider to scope search</option></select>
+        <p id="scope-summary" aria-live="polite">Loading local evidence inventory.</p>
         <label class="checkbox"><input id="use-terms" type="checkbox"> Expand exact aliases using reviewed local terms (optional)</label>
         <button type="submit">Search reviewed text</button>
       </form>

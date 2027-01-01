@@ -19,7 +19,11 @@ const result = {
     last_update_post_date_reported:null,has_results_reported:null,metadata_sha256:'0'.repeat(64)}],
   excluded:[],
 };
-function controller(enabled, reply, sources=[]) {
+const counts=(approved=0,pending=0,revoked=0,superseded=0)=>({approved,pending,revoked,superseded});
+const inventory={clinical_coverage:false,external_connectors:'not invoked',manual_source_versions_by_status:counts(2),
+  providers:topics.map(p=>({...p,topics:p.topics.map(t=>({...t,source_versions_by_status:counts(p.id==='clinvar'?1:0,1),
+    approved_efetch_version_sources:p.id==='clinvar'?1:0}))}))};
+function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,data:inventory})) {
   const elements = new Map(), calls = [];
   function node(tag) {
     return {
@@ -28,7 +32,7 @@ function controller(enabled, reply, sources=[]) {
       append(...args){for(const child of args)this.appendChild(child);},
       appendChild(child){if(this.tag==='select'&&!this.children.length)this.value=child.value;this.children.push(child);},
       replaceChildren(...args){this.children=[];this.value='';this.textContent='';this.append(...args);},
-      setAttribute(){}, addEventListener(name,fn){this.listeners[name]=fn;},
+      querySelectorAll(){return [];}, setAttribute(){}, addEventListener(name,fn){this.listeners[name]=fn;},
     };
   }
   for(const match of html.matchAll(/<([a-z]+)[^>]*\bid="([^"]+)"[^>]*>/g)){
@@ -50,7 +54,7 @@ function controller(enabled, reply, sources=[]) {
     createElement:node,createTextNode:value=>({textContent:value}),
   },fetch:async(path,options)=>{
     calls.push({path,options});
-    const item=Object.hasOwn(routes,path)?{status:200,data:routes[path]}:await reply(path,options);
+    const item=path==='/api/dev/knowledge/discovery/inventory'?await inventoryReply():Object.hasOwn(routes,path)?{status:200,data:routes[path]}:await reply(path,options);
     return {status:item.status,ok:item.status===200,json:async()=>item.data};
   }});
   vm.runInContext(source,context);
@@ -515,4 +519,67 @@ test('explicit enriched ClinVar approval discloses withdrawal and posts exact re
   checkbox.checked=true;checkbox.listeners.change();button.listeners.click();await turn();
   assert.equal(approved,true);
   assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
+});
+
+test('local inventory is available with public lookup disabled; exact scoped search excludes alias expansion',async()=>{
+  const c=controller(false,(path,options)=>{
+    assert.equal(path,'/api/dev/knowledge/search');
+    assert.deepEqual(JSON.parse(options.body),{query:'violet',use_terms:false,discovery_scope:{provider:'clinvar',topic:'hbb'}});
+    return {status:200,data:{results:[],normalization:{status:'disabled'},discovery_scope:{provider:'clinvar',topic:'hbb'},notice:'Original discovery query only.'}};
+  });
+  await turn();
+  const provider=c.elements.get('scope-provider'),topic=c.elements.get('scope-topic');
+  assert.equal(provider.disabled,false);
+  assert.match(c.elements.get('scope-summary').textContent,/1 of 3 fixed discovery topics/);
+  assert.match(c.elements.get('scope-summary').textContent,/Manual excerpts: 2 approved/);
+  c.elements.get('use-terms').checked=true;
+  provider.value='clinvar';provider.listeners.change();
+  assert.equal(topic.value,'hbb');assert.equal(topic.disabled,false);
+  assert.equal(c.elements.get('use-terms').checked,false);assert.equal(c.elements.get('use-terms').disabled,true);
+  assert.match(c.elements.get('scope-summary').textContent,/1 approved, 1 pending/);
+  assert.match(c.elements.get('scope-summary').textContent,/1 approved with EFetch/);
+  c.elements.get('query').value='violet';
+  c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
+  assert.ok(texts(c.elements.get('results')).some(t=>t.includes('No approved excerpt matched')));
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+  assert.equal(c.elements.get('discover').disabled,true);
+  provider.value='';provider.listeners.change();
+  assert.equal(c.elements.get('use-terms').disabled,false);assert.equal(topic.disabled,true);
+  assert.equal(c.elements.get('results').children.length,0);
+});
+
+test('scoped result cannot render after scope changes or mismatched response',async()=>{
+  let response;
+  const c=controller(false,(path,options)=>{
+    assert.equal(path,'/api/dev/knowledge/search');
+    return new Promise(resolve=>{response=resolve;});
+  });
+  await turn();
+  const provider=c.elements.get('scope-provider');
+  c.elements.get('query').value='violet';
+  provider.value='clinvar';provider.listeners.change();
+  c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
+  provider.value='clinicaltrials';provider.listeners.change();
+  response({status:200,data:{results:[{title:'Stale synthetic hit'}],discovery_scope:{provider:'clinvar',topic:'hbb'}}});
+  await turn();assert.equal(c.elements.get('results').children.length,0);
+  c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
+  response({status:200,data:{results:[],discovery_scope:{provider:'clinvar',topic:'hbb'}}});
+  await turn();assert.match(c.elements.get('status').textContent,/Unexpected scoped search response/);
+  assert.equal(c.elements.get('results').children.length,0);
+});
+
+test('inventory refresh failure never silently broadens selected scope',async()=>{
+  let failed=false;
+  const c=controller(false,()=>{throw Error('Unexpected search request');},[],()=>failed?
+    {status:409,data:{detail:'Synthetic integrity issue'}}:{status:200,data:inventory});
+  await turn();
+  const provider=c.elements.get('scope-provider');
+  provider.value='clinvar';provider.listeners.change();failed=true;
+  c.elements.get('refresh').listeners.click();await turn();
+  assert.equal(provider.value,'clinvar');
+  assert.match(c.elements.get('scope-summary').textContent,/inventory unavailable/);
+  c.elements.get('query').value='violet';
+  c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
+  assert.match(c.elements.get('status').textContent,/no unscoped fallback/);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
 });

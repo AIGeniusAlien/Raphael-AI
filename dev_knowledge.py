@@ -26,6 +26,8 @@ from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
 from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
+from pubmed.topic_scope import (require_scope, snapshot_scope, inventory_template, empty_counts,
+                                MAX_LINKED_VERSIONS, SQL_SCOPE_FILTER)
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
 )
@@ -214,11 +216,18 @@ class DiscoveryIn(BaseModel):
     limit: StrictInt = Field(default=10, ge=1, le=20)
 
 
+class DiscoveryScopeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["pubmed", "clinvar", "clinicaltrials"]
+    topic: str = Field(min_length=1, max_length=100)
+
+
 class SearchIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     query: str = Field(min_length=2, max_length=1000)
     top_k: int = Field(default=12, ge=1, le=30)
     use_terms: StrictBool = False
+    discovery_scope: DiscoveryScopeIn | None = None
 
 
 def _chunks(content, size=1200, overlap=150):
@@ -304,7 +313,7 @@ def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]
 
 
-def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_provenance=False):
+def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_provenance=False, discovery_scope=None):
     """Return approved-current lexical matches with provenance and resolvable IDs.
 
     score is the fraction of query tokens in the chunk/title, not semantic
@@ -314,10 +323,19 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
     """
     if not isinstance(query, str) or len(query) > 1000 or not 1 <= top_k <= 30:
         raise ValueError("Bounded string query and top_k in 1..30 required.")
+    params = {"t": tenant, "k": top_k}
+    scope_sql = ""
+    if discovery_scope is not None:
+        provider, topic = require_scope(*discovery_scope)
+        params.update(p=provider, topic=topic)
+        # Guard invalid JSON before SQLite extraction; verify returned snapshot
+        # hashes and canonical identity below. Filter before ranking/limit.
+        scope_sql = SQL_SCOPE_FILTER
     tokens = _tokens(query)
     if not tokens:
         return []
     match = " OR ".join('"' + token + '"' for token in tokens)
+    params["q"] = match
     with engine.connect() as c:
         rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
                               "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,bm25(dev_evidence_fts) AS lexical_rank" +
@@ -325,8 +343,8 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
                               "JOIN dev_evidence_sources s ON s.id=ch.source_id "
                               "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" +
                               _OBSERVATION_JOIN + " WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
-                              "ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
-                         {"q": match, "t": tenant, "k": top_k}).mappings().all()
+                              + scope_sql + " ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
+                         params).mappings().all()
     results = []
     for row in rows:
         words = set(_tokens(row["title"] + " " + row["chunk_body"]))
@@ -335,6 +353,12 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
         age = (datetime.now(timezone.utc).date() - date.fromisoformat(row["source_date"])).days if row["source_date"] else None
         provenance = _provenance(row)
         metadata_monitor = _monitor_state(row, provenance)
+        if discovery_scope is not None:
+            try:
+                if snapshot_scope(provenance, row["url"]) != (provider, topic):
+                    raise ValueError("Scope mismatch.")
+            except (ValueError, TypeError, KeyError):
+                raise HTTPException(409, "Stored discovery scope requires integrity review.") from None
         results.append({
             "chunk_id": row["chunk_id"], "doc_id": f"local-source:{row['id']}", "title": row["title"],
             "tier": row["tier"], "source_type": row["source_type"], "org": row["org"],
@@ -351,6 +375,45 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
             "citation_path": f"/api/dev/knowledge/citations/{row['chunk_id']}",
         })
     return results
+
+
+def discovery_inventory(c, tenant):
+    """Tenant-local inventory of stored source versions by exact intake scope.
+
+    A discovery topic records the query used at intake, not the content's
+    specialty, clinical relevance or completeness. Manual versions remain
+    separate; observations never relabel the original snapshot.
+    """
+    providers = inventory_template()
+    index = {(provider["id"], topic["id"]): topic
+             for provider in providers for topic in provider["topics"]}
+    manual = empty_counts()
+    for row in c.execute(text(
+            "SELECT s.status,count(*) AS n FROM dev_evidence_sources s "
+            "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+            "WHERE s.tenant=:t AND d.source_id IS NULL GROUP BY s.status"),
+            {"t": tenant}).mappings():
+        manual[row["status"]] = row["n"]
+    linked = c.execute(text(
+        "SELECT s.url,s.status,d.snapshot_json,d.snapshot_sha256 "
+        "FROM dev_evidence_sources s JOIN dev_evidence_discovery d ON d.source_id=s.id "
+        "WHERE s.tenant=:t ORDER BY s.id LIMIT :limit"),
+        {"t": tenant, "limit": MAX_LINKED_VERSIONS + 1}).mappings()
+    for number, row in enumerate(linked, 1):
+        if number > MAX_LINKED_VERSIONS:
+            raise HTTPException(409, "Discovery inventory exceeds the bounded development limit; no partial totals reported.")
+        snapshot = _provenance(row)
+        try:
+            topic = index[snapshot_scope(snapshot, row["url"])]
+            topic["source_versions_by_status"][row["status"]] += 1
+            if (row["status"] == "approved" and snapshot["provider"] == "clinvar"
+                    and snapshot["record"].get("vcv_accession_version_reported")):
+                topic["approved_efetch_version_sources"] += 1
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(409, "Stored discovery scope requires integrity review.") from None
+    return {"providers": providers, "manual_source_versions_by_status": manual,
+            "clinical_coverage": False, "external_connectors": "not invoked",
+            "notice": "Inventory of source versions by original discovery query, not topic relevance, clinical competence, currency or completeness. Only approved versions are eligible for retrieval."}
 
 
 def _withdraw_source(c, source_id):
@@ -637,6 +700,15 @@ def install_knowledge(app, ctx):
                     {"id": "clinicaltrials", "label": "ClinicalTrials.gov", "topics": topics(TRIAL_TOPICS)},
                 ],
                 "enabled": discovery_enabled(), "clinical_coverage": False}
+
+    @router.get("/discovery/inventory")
+    def reviewed_discovery_inventory(user=Depends(ctx.clinician)):
+        # No live discovery and no dependence on the external opt-in flag.
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            result = discovery_inventory(c, user["tenant"])
+            ctx.audit(c, user, "read_discovery_inventory", "evidence_source")
+            return result
 
     @router.post("/discovery/{provider}")
     async def discover_public(provider: Literal["pubmed", "clinvar", "clinicaltrials"],
@@ -1089,12 +1161,23 @@ def install_knowledge(app, ctx):
     @router.post("/search")
     def search(body: SearchIn, user=Depends(ctx.clinician)):
         from medical_terms import expand_query
+        scope = None
+        if body.discovery_scope is not None:
+            try:
+                scope = require_scope(body.discovery_scope.provider, body.discovery_scope.topic)
+            except ValueError:
+                raise HTTPException(422, "Select a fixed discovery provider and topic.") from None
+            if body.use_terms:
+                raise HTTPException(422, "Discovery-scoped search cannot expand unscoped terminology.")
         normalization = expand_query(engine,user["tenant"],body.query) if body.use_terms else {"query":body.query,"status":"disabled","mappings":[]}
-        results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k, include_discovery_provenance=True)
+        results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k,
+                                  include_discovery_provenance=True, discovery_scope=scope)
         with engine.begin() as c:
             ctx.audit(c, user, "search_evidence", "evidence_source")
         return {"results": results, "normalization": normalization, "retrieval_method": "sqlite_fts5_lexical",
-                "notice": "Only clinician-reviewed supplied excerpts are searched; source truth and permission are not independently verified."}
+                "discovery_scope": {"provider": scope[0], "topic": scope[1]} if scope else None,
+                "notice": "Only clinician-reviewed supplied excerpts are searched; source truth and permission are not independently verified."
+                          + (" Scope is the original discovery query, not verified specialty relevance." if scope else "")}
 
     @router.get("/citations/{chunk_id}")
     def citation(chunk_id: str, user=Depends(ctx.clinician)):

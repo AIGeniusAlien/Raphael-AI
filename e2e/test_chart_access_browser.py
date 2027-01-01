@@ -51,12 +51,39 @@ class ChartAccessBrowserTests(unittest.TestCase):
                             page.locator('#clinician').select_option('consultant');page.locator('#purpose').fill('Synthetic specialist chart review');page.locator('#authorize').check();page.locator('#grant-form button').click();expect(page.locator('#status')).to_contain_text('Full-chart access granted')
                             self.assertEqual(consultant.request.get(path).status,200)
                             conversation=consultant.request.post(path+'/conversations',data={'title':'Synthetic authorized thread'}).json()['id']
-                            page.once('dialog',lambda dialog:dialog.accept());page.get_by_role('button',name='Revoke consultant access',exact=True).click();expect(page.locator('#status')).to_contain_text('Future full-chart access revoked')
+                            recipient_ids={row["username"]:row["id"] for row in patient.request.get('/api/dev/chart-access/clinicians').json()}
+                            def revoke_and_verify(name):
+                                recipient=recipient_ids[name]
+                                endpoint=path+'/chart-access/'+str(recipient)+'/revoke'
+                                page.once('dialog',lambda dialog:dialog.accept())
+                                # A stale success message or prior history item cannot
+                                # substitute for this clinician's actual durable mutation.
+                                with page.expect_response(lambda response: response.url==base+endpoint and response.request.method=='POST') as pending:
+                                    page.get_by_role('button',name='Revoke '+name+' access',exact=True).click()
+                                response=pending.value
+                                self.assertEqual(response.status,200)
+                                self.assertEqual(response.json()['future_access'],'denied')
+                                expect(page.locator('#permissions article').filter(has=page.get_by_role('heading',name=name,exact=True))).to_contain_text('No active chart access')
+                                expect(page.locator('#history')).to_contain_text('clinician '+str(recipient)+' · revoke · Patient revoked')
+                                persisted=patient.request.get(path+'/chart-access')
+                                self.assertEqual(persisted.status,200)
+                                decision=next(row for row in persisted.json()['clinicians'] if row['clinician_id']==recipient)
+                                self.assertFalse(decision['active'])
+                                self.assertEqual(decision['latest_decision']['decision'],'revoke')
+                            revoke_and_verify('consultant')
                             self.assertEqual(consultant.request.get(path).status,404);self.assertEqual(consultant.request.get('/api/dev/conversations/'+str(conversation)+'/messages').status,404)
                             self.assertEqual(consultant.request.get('/api/dev/inbox').json()['threads'],[])
-                            page.once('dialog',lambda dialog:dialog.accept());page.get_by_role('button',name='Revoke creator access',exact=True).click();expect(page.locator('#history')).to_contain_text('Patient revoked')
+                            # The former wait ("Patient revoked") is already true
+                            # from the consultant, even while creator access is active.
+                            expect(page.locator('#history')).to_contain_text('Patient revoked')
+                            self.assertEqual(creator.request.get(path).status,200)
+                            revoke_and_verify('creator')
                             self.assertEqual(creator.request.get(path).status,404)
-                            page.reload();expect(page.locator('#history')).to_contain_text('Patient revoked')
+                            page.reload()
+                            for recipient in recipient_ids.values():
+                                expect(page.locator('#history')).to_contain_text('clinician '+str(recipient)+' · revoke · Patient revoked')
+                            self.assertEqual(creator.request.get(path).status,404)
+                            self.assertEqual(consultant.request.get(path).status,404)
                             self.assertTrue(page.evaluate('() => document.documentElement.scrollWidth <= innerWidth'));self.assertFalse(errors,errors)
                         finally:browser.close()
                 finally:

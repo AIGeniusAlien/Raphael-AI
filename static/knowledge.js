@@ -395,21 +395,25 @@
     const expected = generation;
     const [data, counts] = await Promise.all([api('/knowledge/terms'), api('/knowledge/terms/coverage')]);
     if (generation !== expected) return;
-    $('term-coverage').textContent = counts.facets.length ? counts.facets.map(item => `${item.specialty}: ${item.active_terms} active terms, ${item.source_versions} source versions; clinical validation absent`).join('; ') : 'No active reviewed terminology coverage.';
+    const integrityBlocked=data.integrity_status==='integrity_review_required'||counts.integrity_status==='integrity_review_required';
+    const budgetBlocked=data.integrity_status==='coverage_budget_exceeded'||counts.integrity_status==='coverage_budget_exceeded';
+    $('term-coverage').textContent = integrityBlocked ? 'Terminology integrity review required. Alias expansion and coverage are blocked; ordinary excerpt search remains available.' : budgetBlocked ? 'Terminology verification budget exceeded. Alias expansion and coverage are unavailable.' : counts.facets.length ? counts.facets.map(item => `${item.specialty}: ${item.active_terms} active terms, ${item.source_versions} source versions; clinical validation absent`).join('; ') : 'No active reviewed terminology coverage.';
     $('terms').replaceChildren();
     for (const term of data.terms) {
       const article = element('article'); article.dataset.termId = String(term.id);
+      const corrupt=term.integrity_status==='integrity_review_required'||term.bound_source_review_required===true;
       article.appendChild(element('h3', term.canonical));
-      article.appendChild(element('p', `${term.aliases.join(', ')} → ${term.canonical} · ${term.specialty} · ${term.kind} · ${term.status} · ${term.active_for_search ? 'active for opt-in search' : 'inactive for search'}`));
+      if(corrupt)article.appendChild(element('p','Stored mapping or its bound source failed integrity checks. It cannot be reviewed or expanded; explicit withdrawal is available.'));
+      else article.appendChild(element('p', `${term.aliases.join(', ')} → ${term.canonical} · ${term.specialty} · ${term.kind} · ${term.status} · ${term.active_for_search ? 'active for opt-in search' : 'inactive for search'}`));
       article.appendChild(element('p', `Source ${term.source_id}; version SHA-256 ${term.source_version_sha256}; mapping SHA-256 ${term.content_sha256}`, 'meta'));
       const source = element('button', 'Read bound source'); source.type = 'button';
-      source.addEventListener('click', () => action(() => showSource(term.source_id))); article.appendChild(source);
+      source.addEventListener('click', () => action(() => showSource(term.source_id))); if(!corrupt)article.appendChild(source);
       if (term.status !== 'revoked') {
         const label = element('label'); label.className = 'checkbox';
         const check = element('input'); check.type = 'checkbox';
-        label.append(check, document.createTextNode(' I reviewed this exact mapping and bound source version. This is not independent clinical validation.'));
+        label.append(check, document.createTextNode(corrupt?' I confirm withdrawal of this exact stored mapping; its historical payload is retained.':' I reviewed this exact mapping and bound source version. This is not independent clinical validation.'));
         article.appendChild(label);
-        for (const target of term.status === 'pending' ? ['review', 'revoke'] : ['revoke']) {
+        for (const target of term.status === 'pending' && !corrupt ? ['review', 'revoke'] : ['revoke']) {
           const button = element('button', target === 'review' ? 'Review term mapping' : 'Revoke term mapping'); button.type = 'button';
           button.addEventListener('click', () => action(async () => {
             if (!check.checked) throw new Error('Read the bound source and attest review of this exact mapping first.');
@@ -417,6 +421,7 @@
             try {
               await api(`/knowledge/terms/${term.id}/${target}`, {content_sha256:term.content_sha256, source_version_sha256:term.source_version_sha256, content_reviewed:true});
               if (generation !== expected) return;
+              if(target==='revoke')clearSearch();
               await loadTerms(); status(target === 'review' ? 'Mapping reviewed for opt-in alias search.' : 'Mapping revoked; retained history is not deleted.');
             } finally { button.disabled = false; }
           })); article.appendChild(button);

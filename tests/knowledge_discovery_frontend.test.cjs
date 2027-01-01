@@ -666,7 +666,7 @@ test('packet queues manual and discovery-linked excerpts locally, then submits e
   assert.equal(payload.sources[1].url,candidate.records[0].url);
   assert.equal(c.elements.get('packet-clear').disabled,true);
   finish({status:200,data:{results:payload.sources.map((x,i)=>({id:i+1,item:i+1,title:x.title,version:1,status:'pending',deduplicated:false})),
-    created_pending:2,deduplicated:0,auto_approved:false,indexed:false}});
+    packet_id:17,manifest_sha256:"a".repeat(64),created_pending:2,deduplicated:0,auto_approved:false,indexed:false}});
   await turn();await turn();
   assert.match(c.elements.get('packet-count').textContent,/No queued/);
   assert.match(c.elements.get('status').textContent,/2 new pending versions/);
@@ -687,4 +687,43 @@ test('failed packet keeps queued excerpts, duplicate URL blocks, session loss cl
   assert.equal(c.elements.get('workspace').hidden,true);
   assert.match(c.elements.get('packet-count').textContent,/No queued/);
   assert.equal(c.elements.get('packet-list').children.length,0);
+});
+
+const historySummary={packet_id:17,submitted_by_account_id:2,created_at:'2027-01-01T00:00:00Z',item_count:1,manifest_sha256:'a'.repeat(64),
+  created_pending:1,deduplicated:0,auto_approved:false,indexed:false};
+const historyDetail={...historySummary,items:[{item:1,source_id:7,version:1,version_sha256:'b'.repeat(64),snapshot_sha256:null,
+  title:'<img src=x> synthetic',status_at_intake:'pending',current_status:'approved',deduplicated:false}]};
+test('history explicitly loads recorded membership and separates historical and current state',async()=>{
+  const c=controller(false,path=>{
+    if(path.endsWith('/source-packets'))return {status:200,data:{packets:[historySummary],next_before:null}};
+    assert.equal(path,'/api/dev/knowledge/source-packets/17');return {status:200,data:historyDetail};
+  });
+  await turn();
+  assert.equal(c.calls.filter(x=>x.path.includes('source-packets')).length,0);
+  c.elements.get('packet-history-refresh').listeners.click();await turn();
+  c.elements.get('packet-history').children[0].children[1].listeners.click();await turn();
+  const detail=texts(c.elements.get('packet-history-detail'));
+  assert.ok(detail.includes('<img src=x> synthetic'));
+  assert.ok(detail.some(t=>t.includes('at intake: pending · current status: approved')));
+  assert.ok(detail.includes('Open current source version'));
+  assert.equal(c.calls.filter(x=>x.options.method==='POST').length,0);
+});
+test('history rejects mismatched manifest and clears displayed detail on session loss',async()=>{
+  let code=200, digest='c'.repeat(64);
+  const c=controller(false,path=>{
+    if(path.endsWith('/source-packets'))return {status:code,data:code===200?{packets:[historySummary],next_before:null}:{detail:'Session revoked'}};
+    return {status:200,data:{...historyDetail,manifest_sha256:digest}};
+  });
+  await turn();c.elements.get('packet-history-refresh').listeners.click();await turn();
+  const button=c.elements.get('packet-history').children[0].children[1];
+  button.listeners.click();await turn();
+  assert.equal(c.elements.get('packet-history-detail').children.length,0);
+  assert.match(c.elements.get('status').textContent,/mismatched/);
+  digest=historySummary.manifest_sha256;
+  button.listeners.click();await turn();
+  assert.ok(c.elements.get('packet-history-detail').children.length>0);
+  code=401;c.elements.get('packet-history-refresh').listeners.click();await turn();
+  assert.equal(c.elements.get('workspace').hidden,true);
+  assert.equal(c.elements.get('packet-history').children.length,0);
+  assert.equal(c.elements.get('packet-history-detail').children.length,0);
 });

@@ -220,3 +220,80 @@ class ProcedureTests(unittest.TestCase):
             with self.engine.begin() as c:
                 with self.assertRaises(Exception):c.execute(text(statement))
         self.assertEqual(self.get(run).json()['revision'],1)
+
+    def test_source_corruption_blocks_approval_action_coverage_export_but_preserves_withdrawal(self):
+        template,run=self.start();run=self.publish(run);self.login('patient');self.authorize(run);self.login()
+        current=self.get(run).json()
+        pending=self.template(title='Pending separate synthetic fixture')
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_chunks SET body='Corrupt synthetic marker' WHERE source_id=:s"),{'s':self.source['id']})
+        self.assertEqual(self.approve(pending).status_code,409)
+        self.assertEqual(self.client.post('/api/dev/procedures/templates',json=pending['content']).status_code,409)
+        self.assertEqual(self.client.post(f"/api/dev/procedures/patients/{self.patient['id']}/runs",json={'template_id':template['id'],'idempotency_key':str(uuid4())}).status_code,409)
+        detail=self.client.get(f"/api/dev/procedures/templates/{template['id']}").json()
+        self.assertEqual(detail['integrity_status'],'integrity_review_required')
+        self.assertIsNone(detail['content']);self.assertNotIn('source_url',detail)
+        coverage=self.client.get('/api/dev/procedures/coverage').json()
+        self.assertEqual(coverage['facets'],[]);self.assertEqual(coverage['integrity_status'],'integrity_review_required')
+        historical=self.get(run).json()
+        self.assertIsNone(historical['snapshot']);self.assertIsNone(historical['steps']);self.assertFalse(historical['actionable'])
+        self.assertEqual(self.client.post(f"/api/dev/procedures/runs/{run['id']}/steps/clinician_marker",json={'expected_revision':current['revision'],'status':'acknowledged'}).status_code,409)
+        self.assertEqual(self.client.get(f"/api/dev/procedures/runs/{run['id']}/events").status_code,409)
+        export=self.exported()['runs'][0]
+        self.assertTrue(export['instructions_withheld']);self.assertEqual(export['withholding_reason'],'integrity_review_required')
+        self.assertIsNone(export['snapshot']);self.assertIsNone(export['steps'])
+        self.assertNotIn('Corrupt synthetic marker',json.dumps(export))
+        self.assertEqual(self.get(run).status_code,409)
+        self.assertEqual(self.client.post(f"/api/dev/procedures/runs/{run['id']}/authorization",json={'expected_revision':current['revision'],'authorize':True,'understands_coordination_only':True}).status_code,409)
+        self.authorize(current,False)
+        self.login();self.assertEqual(self.get(run).status_code,404)
+        self.assertEqual(self.approve(template,target='revoke',content_reviewed=False,permission_reviewed=False).status_code,409)
+        path=f"/api/dev/procedures/templates/{template['id']}/withdraw-blocked"
+        self.assertEqual(self.client.post(path,json={'expected_version':template['version']+1,'confirm_withdrawal':True}).status_code,409)
+        result=self.client.post(path,json={'expected_version':template['version'],'confirm_withdrawal':True})
+        self.assertEqual(result.status_code,200,result.text);self.assertEqual(result.json()['status'],'revoked')
+
+    def test_tampered_template_content_never_returns_or_deduplicates_as_valid(self):
+        pending=self.template()
+        self.assertEqual(self.client.post(f"/api/dev/procedures/templates/{pending['id']}/withdraw-blocked",json={'expected_version':pending['version'],'confirm_withdrawal':True}).status_code,409)
+        with self.engine.begin() as c:
+            # Deliberately simulate storage corruption outside ordinary immutable API.
+            c.execute(text("DROP TRIGGER dev_procedure_template_content_immutable"))
+            c.execute(text("UPDATE dev_procedure_templates SET content=:x WHERE id=:i"),{'x':'{"secret":"CORRUPT_SYNTHETIC"}','i':pending['id']})
+        response=self.client.get('/api/dev/procedures/templates')
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertNotIn('CORRUPT_SYNTHETIC',response.text)
+        self.assertIsNone(response.json()['templates'][0]['content'])
+        self.assertEqual(self.approve(pending).status_code,409)
+        self.assertEqual(self.client.post('/api/dev/procedures/templates',json=pending['content']).status_code,409)
+        self.assertEqual(self.client.post(f"/api/dev/procedures/templates/{pending['id']}/withdraw-blocked",json={'expected_version':pending['version'],'confirm_withdrawal':True}).status_code,200)
+
+    def test_corrupted_snapshot_blocks_publication_and_patient_export_without_disabling_intact_template(self):
+        template,run=self.start()
+        _,published=self.start();published=self.publish(published)
+        with self.engine.begin() as c:
+            c.execute(text("DROP TRIGGER dev_procedure_run_snapshot_immutable"))
+            for item in (run,published):
+                altered=dict(item['snapshot'],source_title='CORRUPT_SNAPSHOT_TEXT')
+                c.execute(text("UPDATE dev_procedure_runs SET snapshot=:s WHERE id=:i"),{'s':json.dumps(altered,sort_keys=True,separators=(',',':')),'i':item['id']})
+        self.assertTrue(self.client.get(f"/api/dev/procedures/templates/{template['id']}").json()['active_for_use'])
+        self.assertEqual(self.client.post(f"/api/dev/procedures/runs/{run['id']}/publish",json={'expected_revision':1,'content_reviewed':True}).status_code,409)
+        self.assertEqual(self.get(run).json()['integrity_status'],'integrity_review_required')
+        self.assertNotIn('CORRUPT_SNAPSHOT_TEXT',self.get(published).text)
+        export=self.exported()['runs'][0]
+        self.assertIsNone(export['snapshot']);self.assertTrue(export['instructions_withheld'])
+        self.assertEqual(self.get(published).status_code,409)
+        self.authorize(published,False)
+        self.login();self.assertEqual(self.get(published).status_code,404)
+
+    def test_discovery_link_removal_blocks_procedure_source(self):
+        from tests.test_public_discovery_api import DiscoveryAPITests
+        link=DiscoveryAPITests.get_candidate(self,"clinvar","hbb","456")
+        source=self.post('/api/dev/knowledge/sources',DiscoveryAPITests.intake_payload(self,link)).json()
+        self.post(f"/api/dev/knowledge/sources/{source['id']}/approve",{'version_sha256':source['version_sha256'],'provenance_reviewed':True})
+        template=self.template(source_id=source['id'],source_version_sha256=source['version_sha256'])
+        self.assertEqual(self.approve(template).status_code,200)
+        with self.engine.begin() as c:
+            c.execute(text("DELETE FROM dev_evidence_discovery WHERE source_id=:s"),{'s':source['id']})
+        self.assertEqual(self.client.get(f"/api/dev/procedures/templates/{template['id']}").json()['integrity_status'],'integrity_review_required')
+        self.assertEqual(self.client.get('/api/dev/procedures/coverage').json()['integrity_status'],'integrity_review_required')

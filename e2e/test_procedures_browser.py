@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import httpx
 from playwright.sync_api import expect,sync_playwright
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine,text
 from dev_portal import init_portal_schema,create_dev_user
 from dev_procedures import SECTIONS
 from dev_verify import isolated_environment
@@ -84,8 +84,33 @@ class ProceduresBrowserTests(unittest.TestCase):
                                     self.assertTrue(page.evaluate('document.documentElement.scrollWidth<=innerWidth'),label+' '+name);page.screenshot(path=str(output/f'procedures-{label}-{name}.png'),full_page=True)
                             patient.get_by_role('button',name='Revoke coordination',exact=True).click();expect(patient.locator('#run-detail')).to_contain_text('coordination revoked');self.assertEqual(contexts['doctor'].request.get(f'/api/dev/procedures/runs/{run_id}').status,404)
                             patient.locator('#run-detail input[type=checkbox]').check();patient.get_by_role('button',name='Authorize coordination',exact=True).click();expect(patient.locator('#run-detail')).to_contain_text('coordination granted')
+                            # Simulated corruption in this ephemeral database, never production.
+                            mutation=create_engine(url)
+                            try:
+                                with mutation.begin() as c:
+                                    original=c.execute(text("SELECT chunk_id,body FROM dev_evidence_chunks WHERE source_id=:s"),{'s':source['id']}).mappings().one()
+                                    c.execute(text("UPDATE dev_evidence_chunks SET body='Corrupt fixture' WHERE chunk_id=:id"),{'id':original['chunk_id']})
+                                doctor.locator('#refresh').click()
+                                expect(doctor.locator('#coverage')).to_contain_text('integrity review required')
+                                expect(doctor.locator('#templates')).to_contain_text('Content and source link withheld')
+                                expect(doctor.locator('#templates').get_by_role('button',name='Withdraw blocked template')).to_be_visible()
+                                expect(doctor.locator('#templates').get_by_role('button',name='Approve template version')).to_have_count(0)
+                                expect(doctor.locator('#run-template option')).to_have_count(1)
+                                patient.locator('#refresh').click()
+                                expect(patient.locator('#runs')).to_contain_text('integrity review required')
+                                patient.get_by_role('button',name=f'Revoke coordination for checklist {run_id}').click()
+                                expect(patient.locator('#status')).to_contain_text('Coordination revoked')
+                                self.assertEqual(contexts['doctor'].request.get(f'/api/dev/procedures/runs/{run_id}').status,404)
+                                with mutation.begin() as c:
+                                    c.execute(text("UPDATE dev_evidence_chunks SET body=:body WHERE chunk_id=:id"),{'body':original['body'],'id':original['chunk_id']})
+                            finally:mutation.dispose()
+                            patient.locator('#refresh').click()
+                            patient.get_by_role('button',name=f'Checklist {run_id}',exact=False).click()
+                            patient.locator('#run-detail input[type=checkbox]').check()
+                            patient.get_by_role('button',name='Authorize coordination',exact=True).click()
+                            expect(patient.locator('#run-detail')).to_contain_text('coordination granted')
                             self.assertEqual(contexts['doctor'].request.post(f"/api/dev/knowledge/sources/{source['id']}/revoke",data={}).status,200)
-                            patient.locator('#refresh').click();expect(patient.locator('#runs')).to_contain_text('reference no longer current');patient.locator('#runs button').click();expect(patient.locator('#status')).to_contain_text('instructions are withheld');expect(patient.locator('#run-detail')).to_be_empty()
+                            patient.locator('#refresh').click();expect(patient.locator('#runs')).to_contain_text('reference no longer current');patient.get_by_role('button',name=f'Checklist {run_id}',exact=False).first.click();expect(patient.locator('#status')).to_contain_text('instructions are withheld');expect(patient.locator('#run-detail')).to_be_empty()
                             self.assertEqual(contexts['patient'].request.get(f'/api/dev/procedures/runs/{run_id}').status,409);historical=contexts['doctor'].request.get(f'/api/dev/procedures/runs/{run_id}').json();self.assertFalse(historical['active_source_and_template']);self.assertEqual(historical['snapshot']['source_version_sha256'],source['version_sha256'])
                             self.assertFalse(errors,errors)
                         finally:browser.close()

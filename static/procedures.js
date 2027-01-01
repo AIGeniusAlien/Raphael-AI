@@ -21,15 +21,36 @@
     const expected=epoch,patient=$('patient').value,request=++runsRequest;$('runs').replaceChildren();if(!patient)return;
     const data=await api(`/procedures/patients/${patient}/runs`);if(epoch!==expected||request!==runsRequest||$('patient').value!==patient)return;
     if(!data.runs.length)$('runs').appendChild(element('p','No visible checklists for this patient.'));
-    for(const row of data.runs)$('runs').appendChild(button(`Checklist ${row.id} · ${row.state} · coordination ${row.consent_state}${row.active_source_and_template?'':' · reference no longer current'}`,()=>showRun(row.id)));
+    for(const row of data.runs){
+      $('runs').appendChild(button(`Checklist ${row.id} · ${row.state} · coordination ${row.consent_state}${row.active_source_and_template?'':' · reference no longer current'}${row.integrity_status==='integrity_review_required'?' · integrity review required':''}`,()=>showRun(row.id)));
+      if(user.role==='patient'&&!row.active_source_and_template&&row.consent_state!=='revoked')
+        $('runs').appendChild(button('Revoke coordination for checklist '+row.id,async()=>{
+          await api(`/procedures/runs/${row.id}/authorization`,{expected_revision:row.revision,authorize:false,understands_coordination_only:false});
+          if(epoch!==expected)return;selection++;run=null;$('run-detail').replaceChildren();await loadRuns();status('Coordination revoked. Instructions remain withheld.');
+        }));
+    }
   }
   async function loadTemplates(){
-    const expected=epoch;const [data,sources,coverage]=await Promise.all([api('/procedures/templates'),api('/knowledge/sources'),api('/procedures/coverage')]);if(epoch!==expected)return;
+    const expected=epoch;const [data,coverage]=await Promise.all([api('/procedures/templates'),api('/procedures/coverage')]);if(epoch!==expected)return;
+    let sources=[];try{sources=await api('/knowledge/sources');}catch(error){if(epoch!==expected)return;status('Source catalog unavailable; template withdrawal remains available.',true);}if(epoch!==expected)return;
     $('templates').replaceChildren();$('source').replaceChildren();$('run-template').replaceChildren();
     for(const [holder,label] of [[$('source'),'Select a reviewed source'],[$('run-template'),'Select a current approved template']]){const option=element('option',label);option.value='';holder.appendChild(option);}
     for(const source of sources.filter(v=>v.status==='approved')){const option=element('option',`${source.title} · version ${source.version}`);option.value=String(source.id);option.dataset.hash=source.version_sha256;$('source').appendChild(option);}
-    $('coverage').textContent=coverage.facets.length?coverage.facets.map(v=>`${v.specialty}: ${v.templates} current templates; independent clinical validation absent`).join('; '):'No current approved procedure coverage. No comprehensive coverage claim.';
+    $('coverage').textContent=coverage.integrity_status==='integrity_review_required'?'Procedure coverage withheld: source or template integrity review required.':coverage.integrity_status==='coverage_limit_reached'?'Procedure coverage exceeds the bounded inventory; no partial counts reported.':coverage.facets.length?coverage.facets.map(v=>`${v.specialty}: ${v.templates} current templates; independent clinical validation absent`).join('; '):'No current approved procedure coverage. No comprehensive coverage claim.';
     for(const value of data.templates){
+      if(value.integrity_status==='integrity_review_required'){
+        const card=element('article');card.dataset.template=String(value.id);
+        card.append(element('h3','Template #'+value.id+' requires integrity review'),element('p','Content and source link withheld. No approval or new checklist is available.'));
+        if(value.status!=='revoked'){
+          const confirmed=checkbox(card,' Withdraw this recorded version without claiming to review its withheld content.');
+          card.appendChild(button('Withdraw blocked template',async()=>{
+            if(!confirmed.checked)throw new Error('Explicit withdrawal confirmation required.');
+            await api(`/procedures/templates/${value.id}/withdraw-blocked`,{expected_version:value.version,confirm_withdrawal:true});
+            if(epoch!==expected)return;await refresh();$('run-detail').replaceChildren();status('Blocked template withdrawn; no approval or repair performed.');
+          }));
+        }
+        $('templates').appendChild(card);continue;
+      }
       if(value.active_for_use){const option=element('option',`${value.title} · version ${value.version}`);option.value=String(value.id);$('run-template').appendChild(option);}
       const card=element('article');card.dataset.template=String(value.id);card.append(element('h3',`${value.title} · version ${value.version}`),element('p',`${value.status} · ${value.active_for_use?'current for synthetic use':'inactive for new actions'} · ${value.specialty}`),sourceLink(value.source_url),element('p',`Source version ${value.source_version_sha256}; template ${value.content_sha256}`));
       const details=element('details'),summary=element('summary','Read template and checklist content');details.append(summary);
@@ -37,7 +58,7 @@
       for(const step of value.content.steps)details.append(element('p',`${step.assignee} · ${step.phase}: ${step.instruction}`));card.appendChild(details);
       if(value.status!=='revoked'){
         const content=checkbox(card,' I reviewed this exact content and bound source version.');const permission=checkbox(card,' I reviewed permission to use this material. These are attestations, not independent clinical validation.');
-        for(const target of value.status==='pending'?['approve','revoke']:['revoke'])card.appendChild(button(target==='approve'?'Approve template version':'Revoke template version',async()=>{
+        for(const target of value.status==='pending'&&value.source_eligible_for_review!==false?['approve','revoke']:['revoke'])card.appendChild(button(target==='approve'?'Approve template version':'Revoke template version',async()=>{
           if(!content.checked||!permission.checked)throw new Error('Explicit content and permission review are required.');
           await api(`/procedures/templates/${value.id}/${target}`,{content_sha256:value.content_sha256,source_version_sha256:value.source_version_sha256,content_reviewed:true,permission_reviewed:true});if(epoch!==expected)return;await refresh();$('run-detail').replaceChildren();status(target==='approve'?'Template approved for synthetic coordination.':'Template revoked;previous instructions are not actionable.');
         }));
@@ -52,6 +73,7 @@
   async function mutate(path,extra){const selected=run.id,expected=epoch;await api(`/procedures/runs/${selected}/${path}`,{expected_revision:run.revision,...extra});if(epoch!==expected)return;await loadRuns();await showRun(selected);}
   function renderRun(){
     const holder=$('run-detail');holder.replaceChildren();const value=run;
+    if(value.integrity_status==='integrity_review_required'){holder.append(element('h3','Checklist #'+value.id+' requires integrity review'),element('p','Instructions and recorded content are withheld. No further checklist actions are available.'));return;}
     holder.append(element('h3',`${value.snapshot.title} · checklist ${value.id}`),element('p',`${value.state} · coordination ${value.consent_state} · revision ${value.revision}`),element('p',value.notice),sourceLink(value.snapshot.source_url),element('p',`Bound source version ${value.snapshot.source_version_sha256}`));
     if(!value.active_source_and_template)holder.appendChild(element('p','Source/template is no longer current. Further checklist actions are blocked;historical clinician review only.'));
     const references=element('details');references.appendChild(element('summary','Read published reference sections'));

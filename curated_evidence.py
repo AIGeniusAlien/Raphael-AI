@@ -39,6 +39,11 @@ CATALOG={
 URLS=tuple(CATALOG)
 POPULATIONS={'adult','pediatric','general','unknown'}
 POPULATION_TAG_VERSION='cdc-reviewed-scope-v1'
+MAX_INVENTORY_POINTS=10000
+RETRIEVAL_METHOD='qdrant_semantic_bm25_rrf'
+PUBLIC_PAYLOAD_FIELDS=('chunk_id','title','url','text','source_date','source_type','evidence_quality','license','license_url','attribution_notice','content_sha256')
+RETRIEVAL_ANNOTATIONS={'patient_population','population_applicability','score','score_kind','retrieval_method','retrieval_ranks','retrieval_candidate_limit','freshness_status','citation_path'}
+ACTIVE_PAYLOAD_FIELDS=set(PUBLIC_PAYLOAD_FIELDS)|{'population','specialty','population_scope_note','population_tag_version','source_html_sha256','retrieved_at','license_policy_sha256','org','jurisdiction','evidence_strength','tier','doc_id','source_version','ordinal','corpus','is_current','ingestion_state','embedding_model','embedding_dimensions'}
 
 
 def source_population(url):
@@ -122,17 +127,125 @@ def chunks(body,size=1100,overlap=150):
 
 def inventory(c):
     total=c.count(collection(),exact=True).count
-    if total>10000:raise ValueError('Collection exceeds bounded development inventory;manual review required.')
-    points=[];offset=None
+    if not 0<=total<=MAX_INVENTORY_POINTS:raise ValueError('Collection exceeds bounded development inventory;manual review required.')
+    points=[];offset=None;seen_offsets=set();seen_ids=set()
     while True:
         batch,offset=c.scroll(collection_name=collection(),limit=100,offset=offset,with_payload=True,with_vectors=False)
-        points.extend(batch)
+        for point in batch:
+            identifier=str(point.id)
+            if identifier in seen_ids or len(points)>=total:raise ValueError('Collection inventory changed or repeated a point.')
+            seen_ids.add(identifier);points.append(point)
         if offset is None:break
+        if not batch or str(offset) in seen_offsets:raise ValueError('Collection inventory pagination is inconsistent.')
+        seen_offsets.add(str(offset))
+    if len(points)!=total or c.count(collection(),exact=True).count!=total:
+        raise ValueError('Collection inventory changed during review.')
     for point in points:
         p=point.payload or {}
         if p.get('embedding_model')!=MODEL or p.get('embedding_dimensions')!=DIMENSIONS:
             raise ValueError('Existing collection contains another or untagged embedding space;preserve it and select a separate collection.')
     return points
+
+
+def _read_collection(c):
+    """Read-only schema and bounded payload inventory; no embedding request."""
+    vectors=c.get_collection(collection()).config.params.vectors
+    if not hasattr(vectors,'size') or vectors.size!=DIMENSIONS or str(vectors.distance).lower()!='cosine':
+        raise ValueError('Existing collection schema is incompatible;no recreation performed.')
+    return inventory(c)
+
+
+def _hex_digest(value):
+    return isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None
+
+
+def eligible_payloads(points):
+    """Verify complete active document versions from the published payload inventory.
+
+    Reconstruct the overlapping chunks and compare the stored whole-document
+    digest, version, deterministic chunk/point identities and fixed catalog
+    scope. This is integrity against indexed provenance, not independent
+    source authentication or current clinical validity.
+    """
+    groups={};withdrawn=set();active={}
+    for point in points:
+        p=point.payload or {}
+        if p.get('corpus')!=CORPUS:
+            if p.get('url') in CATALOG:raise ValueError('Catalog source has ambiguous corpus identity.')
+            continue
+        url=p.get('url')
+        if url not in CATALOG or p.get('doc_id')!=digest(url):
+            raise ValueError('Catalog source identity requires review.')
+        if p.get('withdrawal') or p.get('retracted') or p.get('ingestion_state')=='withdrawn':withdrawn.add(url)
+        state=p.get('ingestion_state')
+        if type(p.get('is_current')) is not bool or state not in ('staged','archived','published','withdrawn') or p['is_current']!=(state=='published'):
+            raise ValueError('Catalog publication state is inconsistent.')
+        if p['is_current']:groups.setdefault(url,[]).append(point)
+    for url,records in groups.items():
+        if url in withdrawn:raise ValueError('Withdrawn catalog source cannot be current.')
+        if any(type(point.payload.get('ordinal')) is not int for point in records):
+            raise ValueError('Catalog chunk ordinal is invalid.')
+        records.sort(key=lambda point:point.payload['ordinal'])
+        baseline=records[0].payload
+        scope=source_scope(url)
+        if any(baseline.get(key)!=value for key,value in scope.items()):
+            raise ValueError('Catalog source scope requires review.')
+        expected_metadata={'corpus':CORPUS,'org':'CDC','jurisdiction':'United States',
+                           'source_type':'official_clinical_guidance_summary' if '/hcp/' in url else 'official_patient_education',
+                           'tier':'B' if '/hcp/' in url else 'D','license_url':POLICY,'attribution_notice':NOTICE,
+                           'license':'CDC public-domain government text;exceptions reviewed;no images/logos/third-party works',
+                           'evidence_quality':'Official CDC guidance/education;not independently GRADE-rated or a systematic review',
+                           'evidence_strength':None,'embedding_model':MODEL,'embedding_dimensions':DIMENSIONS}
+        if any(key not in baseline or baseline[key]!=value for key,value in expected_metadata.items()):
+            raise ValueError('Catalog rights, source or embedding metadata requires review.')
+        if not isinstance(baseline.get('title'),str) or not baseline['title'].strip() or len(baseline['title'])>2000:
+            raise ValueError('Catalog source title requires review.')
+        published=baseline.get('source_date')
+        if not isinstance(published,str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',published) or date.fromisoformat(published)>datetime.now(timezone.utc).date():
+            raise ValueError('Catalog source date requires review.')
+        if not _hex_digest(baseline.get('content_sha256')) or not _hex_digest(baseline.get('license_policy_sha256')):
+            raise ValueError('Catalog source or rights digest requires review.')
+        version=digest(baseline['content_sha256']+'|'+published)
+        if baseline.get('source_version')!=version:raise ValueError('Catalog source version requires review.')
+        shared={key:value for key,value in baseline.items() if key not in ('text','chunk_id','ordinal','retrieved_at','source_html_sha256')}
+        bodies=[]
+        for ordinal,point in enumerate(records):
+            p=point.payload
+            if set(p)!=ACTIVE_PAYLOAD_FIELDS or p['ordinal']!=ordinal or {key:value for key,value in p.items() if key not in ('text','chunk_id','ordinal','retrieved_at','source_html_sha256')}!=shared:
+                raise ValueError('Catalog version or ordinal lineage is inconsistent.')
+            body=p.get('text')
+            if not isinstance(body,str) or not 1<=len(body)<=1100 or not _hex_digest(p.get('source_html_sha256')):
+                raise ValueError('Catalog excerpt or acquisition digest requires review.')
+            if not isinstance(p.get('retrieved_at'),str) or len(p['retrieved_at'])>80:raise ValueError('Catalog acquisition timestamp requires review.')
+            acquired=datetime.fromisoformat(p['retrieved_at'])
+            if acquired.tzinfo is None or acquired>datetime.now(timezone.utc):raise ValueError('Catalog acquisition timestamp requires review.')
+            identifier=digest(p['doc_id']+'|'+version+'|'+str(ordinal)+'|'+body)
+            if p.get('chunk_id')!=identifier or str(point.id)!=str(uuid.uuid5(uuid.NAMESPACE_URL,identifier)) or identifier in active:
+                raise ValueError('Catalog chunk identity requires review.')
+            active[identifier]=p;bodies.append(body)
+        reconstructed=bodies[0]+''.join(body[150:] for body in bodies[1:])
+        if len(reconstructed)<100 or digest(reconstructed)!=baseline['content_sha256'] or list(chunks(reconstructed))!=bodies:
+            raise ValueError('Catalog document is incomplete or its excerpt digest differs.')
+    return active
+
+
+def verify_current_evidence(items, *, patient=False):
+    """Revalidate exact selected/historical public evidence without embeddings or writes."""
+    if not isinstance(items,list) or len(items)>252:raise ValueError('Curated context exceeds review bounds.')
+    if not items:return
+    c=client()
+    try:
+        active=eligible_payloads(_read_collection(c))
+        for item in items:
+            if not isinstance(item,dict) or item.get('retrieval_method')!=RETRIEVAL_METHOD or 'source_id' in item or str(item.get('doc_id','')).startswith('local-source:'):
+                raise ValueError('Curated evidence identity requires review.')
+            payload=active.get(item.get('chunk_id'))
+            if payload is None:raise ValueError('Curated excerpt is no longer current.')
+            keys=set(PUBLIC_PAYLOAD_FIELDS) if patient else set(payload)
+            allowed=keys|({'score','score_kind','retrieval_method','freshness_status'} if patient else RETRIEVAL_ANNOTATIONS)
+            if set(item)-allowed or any(key not in item or item[key]!=payload[key] for key in keys):
+                raise ValueError('Curated excerpt or provenance changed.')
+    finally:c.close()
 
 
 def ensure_compatible(c,probe,allow_create=False):
@@ -270,16 +383,14 @@ def coverage_status():
     """Read-only indexed coverage,not a claim of clinical-domain competence."""
     c=client()
     try:
-        vectors=c.get_collection(collection()).config.params.vectors
-        if not hasattr(vectors,'size') or vectors.size!=DIMENSIONS:raise ValueError('Incompatible evidence space;no changes made.')
         if c.count(collection(),exact=True).count>1000:raise ValueError('Coverage inventory exceeds this bounded development view.')
-        points=inventory(c)
-        active=[p.payload for p in points if p.payload.get('corpus')==CORPUS and p.payload.get('is_current') is True]
+        points=_read_collection(c)
+        active=list(eligible_payloads(points).values())
         sources=[]
         for url,(population,specialty,note) in CATALOG.items():
             rows=[p for p in active if p.get('url')==url]
             sources.append({'url':url,'population':population,'domain':specialty,'scope_note':note,'indexed_documents':len({p['doc_id'] for p in rows}),'indexed_vectors':len(rows),'source_dates':sorted({p.get('source_date','unknown') for p in rows}),'titles':sorted({p.get('title','Untitled') for p in rows})})
-        return {'read_only':True,'index_checked':True,'collection':collection(),'embedding_model':MODEL,'dimensions':vectors.size,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
+        return {'read_only':True,'index_checked':True,'collection':collection(),'embedding_model':MODEL,'dimensions':DIMENSIONS,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
     finally:c.close()
 
 
@@ -312,11 +423,20 @@ def hybrid_rerank(query,hits,top_k):
 def search(query,top_k=6,population='unknown'):
     if not isinstance(query,str) or not 1<=len(query)<=1000 or not 1<=top_k<=12:raise ValueError('Bounded evidence query required.')
     if population not in POPULATIONS:raise ValueError('Invalid patient population.')
-    vector=encode([query]);c=client()
+    c=client()
     try:
-        points=ensure_compatible(c,vector)
-        if population!='unknown' and any((point.payload or {}).get('corpus')==CORPUS and (point.payload or {}).get('population')!=source_population((point.payload or {}).get('url','')) for point in points):raise ValueError('Explicit population metadata migration/review is required before scoped retrieval.')
+        eligible=eligible_payloads(_read_collection(c))
+        if not eligible:return []
+        vector=encode([query])
+        if vector.shape!=(1,DIMENSIONS) or not np.isfinite(vector).all() or np.linalg.norm(vector)==0:raise ValueError('Actual dimension probe failed.')
         hits=c.search(collection_name=collection(),query_vector=vector[0].tolist(),query_filter=current_filter(population),limit=48,score_threshold=.35,with_payload=True)
+        if len(hits)>48:raise ValueError('Curated result exceeds candidate bounds.')
+        seen=set()
+        for hit in hits:
+            payload=hit.payload or {};identifier=payload.get('chunk_id')
+            if identifier in seen or identifier not in eligible or payload!=eligible[identifier] or str(hit.id)!=str(uuid.uuid5(uuid.NAMESPACE_URL,identifier)) or not math.isfinite(hit.score):
+                raise ValueError('Curated search result differs from verified inventory.')
+            seen.add(identifier)
         out=[]
         for ranked in hybrid_rerank(query,hits,top_k):
             hit=ranked['hit']
@@ -334,9 +454,7 @@ def citation(chunk_id):
     if not re.fullmatch('[0-9a-f]{64}',chunk_id):return None
     c=client()
     try:
-        filters=current_filter();filters.must.append(qm.FieldCondition(key='chunk_id',match=qm.MatchValue(value=chunk_id)))
-        rows,_=c.scroll(collection_name=collection(),scroll_filter=filters,limit=1,with_payload=True,with_vectors=False)
-        return rows[0].payload if rows else None
+        return eligible_payloads(_read_collection(c)).get(chunk_id)
     finally:c.close()
 
 

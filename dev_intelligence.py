@@ -296,7 +296,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
         if token_provider is None and not (os.getenv('LLM_BASE_URL') and os.getenv('LLM_API_KEY') not in (None, '', 'EMPTY')):
             raise HTTPException(503, 'Configure a dedicated development LLM provider to stream responses.')
         from dev_knowledge import search_evidence
-        from dev_evidence_context import load_history, provider_history, verify_context
+        from dev_evidence_context import load_history, provider_history, verify_context, verify_curated_context
         backend = "qdrant" if os.getenv("RAPHAEL_STREAM_EVIDENCE_BACKEND","sqlite") == "qdrant" else "sqlite"
         from dev_account import session_active
         from clinical_population import from_dob
@@ -389,6 +389,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                 # Retrieval can take time: revoke/disable must prevent the initial
                 # provider transmission too, not just subsequent streamed deltas.
                 phase='evidence_eligibility'
+                verify_curated_context(evidence,history_rows,backend=backend)
                 with engine.connect() as c:
                     c.exec_driver_sql('BEGIN')
                     thread_for(c, identifier, user)
@@ -438,6 +439,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                     yield event('canonical',{'text':content,'resolution':'registered_retrieved_labels_only'})
                 if os.getenv('RAPHAEL_VERIFY_CLAIMS')=='1':
                     phase='evidence_eligibility'
+                    verify_curated_context(evidence,history_rows,backend=backend)
                     with engine.connect() as c:
                         c.exec_driver_sql('BEGIN')
                         thread_for(c,identifier,user)
@@ -459,6 +461,8 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                         thread_for(c,identifier,user)
                         attachment_store.history_access(c,current_thread,user)
                         if not session_active(c,request,user):raise HTTPException(401,'Session revoked.')
+                phase='evidence_eligibility'
+                verify_curated_context(evidence,history_rows,backend=backend)
                 phase='completion_authorization'
                 with engine.begin() as c:
                     c.exec_driver_sql('BEGIN IMMEDIATE')
@@ -538,7 +542,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             try:verify_context(c,user['tenant'],[],history_rows,backend=boundary.backend)
             except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Start a new conversation.') from None
 
-        boundary = AssessmentBoundary(engine,user['tenant'],authorize)
+        boundary = AssessmentBoundary(engine,user['tenant'],authorize,history=history_rows)
         result = assessment_generator(case_context=json.dumps({'reported_chart': chart, 'history': history})[:50000], question=body.content, mode='general', tenant=user['tenant'], boundary=boundary)
         from rag.assessment_schema import Assessment
         from pydantic import ValidationError
@@ -546,6 +550,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             result = Assessment.model_validate(result).model_dump()
         except ValidationError:
             raise HTTPException(502, 'Assessment response failed schema validation.')
+        boundary.verify_external_result()
         with engine.begin() as c:
             c.exec_driver_sql('BEGIN IMMEDIATE')
             # A clinical draft cannot persist after account deactivation, logout,

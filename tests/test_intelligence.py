@@ -41,6 +41,7 @@ class IntelligenceTests(unittest.TestCase):
         self.encounter=self.client.post(f"/api/dev/patients/{self.patient['id']}/encounters",json={'title':'Synthetic encounter'}).json()
         # These protocol tests use fabricated retrieval payloads, not approved source rows.
         guard=patch('dev_evidence_context.verify_local_evidence');guard.start();self.addCleanup(guard.stop)
+        remote_guard=patch('curated_evidence.verify_current_evidence');remote_guard.start();self.addCleanup(remote_guard.stop)
         evidence=patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture-1','retrieval_method':'sqlite_fts5_lexical','title':'Synthetic nonclinical fixture','text':'Nonclinical test data','url':'https://example.org/fixture'}]);evidence.start();self.addCleanup(evidence.stop)
 
     def login(self,name='doctor',tenant='one'):
@@ -211,7 +212,7 @@ class IntelligenceTests(unittest.TestCase):
         def provider(messages,model):
             seen.append(messages[0]['content']);yield 'Synthetic fixture [E1, 2025-09-23]'
         self.provider=provider
-        evidence=[{'chunk_id':'fixture-1','text':'Synthetic fixture only','source_date':'2025-09-23'}]
+        evidence=[{'chunk_id':'fixture-1','retrieval_method':'qdrant_semantic_bm25_rrf','text':'Synthetic fixture only','source_date':'2025-09-23'}]
         identifier=self.thread();path=f'/api/dev/intelligence/threads/{identifier}'
         with patch.dict(os.environ,{'RAPHAEL_STREAM_EVIDENCE_BACKEND':'qdrant'}),patch('curated_evidence.search',return_value=evidence),patch('rag.claim_support.screen_claims') as checker:
             response=self.client.post(path+'/stream',json={'content':'Synthetic question with source date'})
@@ -431,7 +432,7 @@ class IntelligenceTests(unittest.TestCase):
         seen=[];thread=self.thread()
         def provider(messages,model):seen.append(messages);yield 'Synthetic conflict and uncertainty [fixture-1] [fixture-2]'
         self.provider=provider
-        evidence=[{'chunk_id':'fixture-1','text':'Synthetic population A fixture supports option A','source_date':'2024-01-01'},{'chunk_id':'fixture-2','text':'Synthetic population B fixture contradicts option A','source_date':'2025-01-01'}]
+        evidence=[{'chunk_id':'fixture-1','retrieval_method':'qdrant_semantic_bm25_rrf','text':'Synthetic population A fixture supports option A','source_date':'2024-01-01'},{'chunk_id':'fixture-2','retrieval_method':'qdrant_semantic_bm25_rrf','text':'Synthetic population B fixture contradicts option A','source_date':'2025-01-01'}]
         with patch.dict(os.environ,{'RAPHAEL_STREAM_EVIDENCE_BACKEND':'qdrant'}),patch('curated_evidence.search',return_value=evidence):
             response=self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic conflicting evidence question'})
         self.assertIn('event: complete',response.text);self.assertIn('Identify conflicting sources',seen[0][0]['content']);self.assertIn('"chunk_id": "E1"',seen[0][0]['content']);self.assertIn('never add chunk_id:',seen[0][0]['content']);self.assertIn('population A',seen[0][0]['content']);self.assertIn('population B',seen[0][0]['content'])

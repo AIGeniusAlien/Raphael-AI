@@ -138,7 +138,7 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
         raise HTTPException(404,'Retrieved citation not found in your conversation.')
     @router.post('/threads/{identifier}/stream')
     def stream(identifier:int,body:Prompt,request:Request,user=Depends(patient_user)):
-        from dev_evidence_context import load_history,provider_history,verify_context
+        from dev_evidence_context import load_history,provider_history,verify_context,verify_curated_context
         backend='qdrant' if os.getenv('RAPHAEL_STREAM_EVIDENCE_BACKEND','sqlite')=='qdrant' else 'sqlite'
         generation=secrets.token_urlsafe(24);notice=safety_notice(body.content);model=os.getenv('LLM_MODEL','gpt-4o-mini')
         with engine.begin() as c:
@@ -182,6 +182,7 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
                 if not evidence:
                     status='abstained';content='No sufficiently relevant reviewed evidence was retrieved.No conversational model request was made.';yield event('abstained',{'text':content});return
                 phase='evidence_eligibility'
+                verify_curated_context(evidence,history_rows,patient=True,backend=backend)
                 with engine.connect() as c:
                     c.exec_driver_sql('BEGIN')
                     active(c,identifier,user,request)
@@ -207,6 +208,7 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
                 yield event('canonical',{'text':content})
                 if os.getenv('RAPHAEL_VERIFY_CLAIMS')=='1':
                     phase='evidence_eligibility'
+                    verify_curated_context(evidence,history_rows,patient=True,backend=backend)
                     from rag.claim_support import screen_claims
                     with engine.connect() as c:
                         c.exec_driver_sql('BEGIN')
@@ -220,6 +222,8 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
                         if c.execute(text('SELECT status FROM dev_patient_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation no longer active.')
                     if claim_screen.get('status')!='passed':
                         status='blocked';yield event('safety_blocked',{'notice':'The draft did not pass claim-support review.Do not rely on this text;ask your clinician.'});return
+                phase='evidence_eligibility'
+                verify_curated_context(evidence,history_rows,patient=True,backend=backend)
                 phase='completion_authorization'
                 with engine.begin() as c:
                     c.exec_driver_sql('BEGIN IMMEDIATE')

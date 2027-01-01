@@ -797,6 +797,11 @@ def development_assessment(*, tenant, boundary, **kwargs):
         if backend == "sqlite":
             from dev_knowledge import search_evidence
             kwargs["evidence_chunks"] = search_evidence(engine, tenant, kwargs["question"][:1000], top_k=TOP_K)
+        else:
+            # Portal assessments may not silently fall back to the separate
+            # legacy vector path with no reviewed curated provenance.
+            from curated_evidence import search
+            kwargs["evidence_chunks"] = search(kwargs["question"][:1000], min(TOP_K,12))
         return raphael_generate(**kwargs, boundary_check=boundary.dispatch)
     except HTTPException:
         raise

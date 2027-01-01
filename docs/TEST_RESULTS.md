@@ -156,3 +156,10 @@ Recovered PR #32 exact regression, scoped dependency audit, engineering
 watch, 32 native simulator cases and unsigned Release compile passed.
 Candidate requires fresh exact CI; no canonical acceptance promotion or
 clinical validation. Curated Qdrant eligibility remains a separate gap.
+
+## 2027-01-01 curated Qdrant eligibility candidate
+
+See [curated inventory and dispatch eligibility](JAN01_CURATED_EVIDENCE_ELIGIBILITY.md).
+PR #33 exact CI passed 703 Python, 113 Node, 13 Chromium, six mobile-source,
+32 actual native simulator cases, dependency audit and engineering watch.
+Fresh candidate CI required; no clinical validation or canonical promotion.

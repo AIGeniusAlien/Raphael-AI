@@ -50,7 +50,7 @@ class CuratedEvidenceTests(unittest.TestCase):
 
     def source(self,text=None):
         text=text or ('Antibiotic synthetic fixture guidance,not real medical evidence. '*7)
-        return ce.parse_source(ce.URLS[0],'<h1>Synthetic fixture</h1><time datetime="2024-01-01"></time><div class="cdc-dfe-body"><p>'+text+'</p></div>','fixture-policy-hash')
+        return ce.parse_source(ce.URLS[0],'<h1>Synthetic fixture</h1><time datetime="2024-01-01"></time><div class="cdc-dfe-body"><p>'+text+'</p></div>',ce.digest('fixture-policy-hash'))
 
     def test_parse_limits_and_preserves_source_body_date_and_reuse_metadata(self):
         source=self.source();self.assertIn('not real medical evidence',source['text']);self.assertEqual(source['source_date'],'2024-01-01');self.assertEqual(source['license_url'],ce.POLICY)

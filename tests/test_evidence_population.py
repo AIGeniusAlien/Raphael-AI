@@ -10,7 +10,7 @@ import curated_evidence as ce
 class EvidencePopulationTests(unittest.TestCase):
     def setup_corpus(self,path):
         def source(url):
-            return ce.parse_source(url,'<h1>Synthetic test source</h1><time datetime="2024-01-01"></time><div class="cdc-dfe-body"><p>'+('Antibiotic synthetic fixture population test,not medical guidance. '*6)+'</p></div>','test-policy')
+            return ce.parse_source(url,'<h1>Synthetic test source</h1><time datetime="2024-01-01"></time><div class="cdc-dfe-body"><p>'+('Antibiotic synthetic fixture population test,not medical guidance. '*6)+'</p></div>',ce.digest('test-policy'))
         factory=lambda:QdrantClient(path=path)
         with patch.object(ce,'client',side_effect=factory),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
             ce.ingest([source(url) for url in ce.URLS[:3]])

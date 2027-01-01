@@ -153,14 +153,17 @@ class RetrievalRoleIntegrationTests(unittest.TestCase):
         install_chart(app,ctx);install_knowledge(app, ctx)
         self.calls = []
         self.chunk_id = None
+        self.after_provider = lambda: None
 
         def clinician_tokens(messages, model):
             self.calls.append(("clinician", messages))
             yield "Synthetic clinician draft ["+self.chunk_id+"]"
+            self.after_provider()
 
         def patient_tokens(messages, model):
             self.calls.append(("patient", messages))
             yield "Synthetic educational explanation [E1]"
+            self.after_provider()
 
         install_intelligence(app, ctx, token_provider=clinician_tokens)
         install_patient_ai(app, ctx, token_provider=patient_tokens)
@@ -200,3 +203,106 @@ class RetrievalRoleIntegrationTests(unittest.TestCase):
         self.assertIn(self.chunk_id, str(self.calls[0][1]))
         self.assertIn("Violet calibration marker".lower(), str(self.calls[1][1]).lower())
         self.assertNotIn(self.chunk_id, str(self.calls[1][1]))
+
+    def paths(self):
+        return (("clinician", f"/api/dev/intelligence/threads/{self.clinician}"),
+                ("patient", f"/api/dev/patient-ai/threads/{self.education}"))
+
+    def ask(self, path):
+        return self.client.post(path+"/stream", json={"content":"Violet synthetic educational fixture"})
+
+    def make_current_source(self,role):
+        self.login("clinician")
+        source=fixture.KnowledgeTests.source(self,content=f"Violet synthetic fixture for {role} boundary test.")
+        self.source_id=source["id"]
+        fixture.KnowledgeTests.approve(self,self.source_id)
+        self.chunk_id=fixture.KnowledgeTests.search(self)[0]["chunk_id"]
+
+    def revoke_source(self):
+        from dev_knowledge import _withdraw_source
+        with self.engine.begin() as c:
+            _withdraw_source(c,self.source_id)
+
+    def assert_eligibility_failure(self,response,path):
+        self.assertIn("event: error",response.text)
+        self.assertIn("evidence_eligibility:EvidenceContextUnavailable",response.text)
+        self.assertNotIn("event: complete",response.text)
+        self.assertEqual(self.client.get(path).json()["messages"][-1]["status"],"failed")
+
+    def test_revoked_between_retrieval_and_dispatch_never_calls_either_model(self):
+        def retrieve_and_revoke(*args,**kwargs):
+            evidence=search_evidence(*args,**kwargs)
+            self.assertTrue(evidence)
+            self.revoke_source()
+            return evidence
+        for role,path in self.paths():
+            self.make_current_source(role)
+            self.login(role)
+            with patch("dev_knowledge.search_evidence",side_effect=retrieve_and_revoke):
+                self.assert_eligibility_failure(self.ask(path),path)
+        self.assertEqual(self.calls,[])
+
+    def test_withdrawn_prior_version_blocks_followups_and_assessment_preserves_history(self):
+        saved={}
+        for role,path in self.paths():
+            self.login(role)
+            self.assertIn("event: complete",self.ask(path).text)
+            self.assertIn("event: complete",self.ask(path).text)
+            saved[role]=self.client.get(path).json()["messages"]
+        self.login("clinician")
+        replacement=fixture.KnowledgeTests.source(self,content="Violet replacement calibration marker, synthetic fixture only.")
+        fixture.KnowledgeTests.approve(self,replacement["id"])
+        self.chunk_id=fixture.KnowledgeTests.search(self)[0]["chunk_id"]
+        for role,path in self.paths():
+            self.login(role)
+            self.assert_eligibility_failure(self.ask(path),path)
+            self.assertEqual(self.client.get(path).json()["messages"][:len(saved[role])],saved[role])
+        self.assertEqual(len(self.calls),4)
+        self.login("clinician")
+        response=self.client.post(self.paths()[0][1]+"/assessment",json={"content":"Synthetic question"})
+        self.assertEqual(response.status_code,409,response.text)
+        self.login("patient")
+        notice=self.client.post(self.paths()[1][1]+"/stream",json={"content":"Synthetic phrase test: diagnose me"})
+        self.assertIn("event: safety_notice",notice.text)
+        self.assertEqual(len(self.calls),4)
+
+    def test_revocation_while_streaming_blocks_checker_and_completion(self):
+        self.after_provider=self.revoke_source
+        for role,path in self.paths():
+            self.make_current_source(role)
+            self.login(role)
+            with patch.dict(os.environ,{"RAPHAEL_VERIFY_CLAIMS":"1"}),patch("rag.claim_support.screen_claims") as checker:
+                self.assert_eligibility_failure(self.ask(path),path)
+                checker.assert_not_called()
+        self.assertEqual(len(self.calls),2)
+
+    def test_removal_after_claim_check_allows_no_completion(self):
+        def checker(*args,**kwargs):
+            self.revoke_source()
+            return {"status":"passed"}
+        for role,path in self.paths():
+            self.make_current_source(role)
+            self.login(role)
+            with patch.dict(os.environ,{"RAPHAEL_VERIFY_CLAIMS":"1"}),patch("rag.claim_support.screen_claims",side_effect=checker) as screen:
+                self.assert_eligibility_failure(self.ask(path),path)
+                screen.assert_called_once()
+        self.assertEqual(len(self.calls),2)
+
+    def test_tampered_historical_excerpt_cannot_be_reused_even_if_citation_still_approved(self):
+        import json
+        for role,path in self.paths():
+            self.login(role)
+            self.assertIn("event: complete",self.ask(path).text)
+            with self.engine.begin() as c:
+                if role=="clinician":
+                    query="SELECT generation_id,evidence FROM dev_ai_generation_evidence"
+                    update="UPDATE dev_ai_generation_evidence SET evidence=:e WHERE generation_id=:g"
+                else:
+                    query="SELECT generation_id,evidence FROM dev_patient_ai_messages WHERE role='assistant'"
+                    update="UPDATE dev_patient_ai_messages SET evidence=:e WHERE generation_id=:g"
+                snapshot=c.execute(text(query)).mappings().one()
+                items=json.loads(snapshot["evidence"])
+                items[0]["text"]="Tampered synthetic historical excerpt"
+                c.execute(text(update),{"e":json.dumps(items),"g":snapshot["generation_id"]})
+            self.assert_eligibility_failure(self.ask(path),path)
+        self.assertEqual(len(self.calls),2)

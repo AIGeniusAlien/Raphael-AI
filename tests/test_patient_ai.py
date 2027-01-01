@@ -22,7 +22,9 @@ class PatientAITests(unittest.TestCase):
         self.password='Synthetic-test-only-patient-ai'
         for tenant,name,role in [('one','doctor','clinician'),('one','patient','patient'),('one','other','patient'),('two','foreign','patient')]:create_dev_user(self.engine,tenant,name,self.password,role)
         self.app=FastAPI();self.ctx=install_dev_portal(self.app,self.engine)
-        self.seen=[];self.evidence=[{'chunk_id':'fixture-immutable','title':'Nonclinical fixture','text':'Test-owned synthetic educational fixture','url':'https://example.org/test','source_date':'2024-01-01','content_sha256':'PROVENANCE-HASH-MUST-NOT-ENTER-MODEL'}]
+        # Protocol tests inject fabricated evidence; real eligibility is tested separately.
+        guard=patch('dev_evidence_context.verify_local_evidence');guard.start();self.addCleanup(guard.stop)
+        self.seen=[];self.evidence=[{'chunk_id':'fixture-immutable','retrieval_method':'sqlite_fts5_lexical','title':'Nonclinical fixture','text':'Test-owned synthetic educational fixture','url':'https://example.org/test','source_date':'2024-01-01','content_sha256':'PROVENANCE-HASH-MUST-NOT-ENTER-MODEL'}]
         def tokens(messages,model):self.seen.append(messages);yield 'Synthetic educational explanation [E1]'
         self.tokens=tokens;self.retrieval=lambda user,question:self.evidence
         install_patient_ai(self.app,self.ctx,token_provider=lambda m,v:self.tokens(m,v),evidence_provider=lambda u,q:self.retrieval(u,q))

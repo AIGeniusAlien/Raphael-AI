@@ -88,7 +88,7 @@ class CareJourneyTests(unittest.TestCase):
         self.login();second=self.intake();self.share(second,ai=True);self.login('receiver')
         self.assertEqual(self.client.post('/api/dev/intelligence/threads',json={'title':'Synthetic','intake_id':second,'patient_id':self.patient}).status_code,422)
         thread=self.client.post('/api/dev/intelligence/threads',json={'title':'Consented synthetic intake','intake_id':second}).json()['id']
-        with patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic nonclinical fixture'}]):
+        with patch('dev_evidence_context.verify_local_evidence'),patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic nonclinical fixture'}]):
             r=self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic question'});self.assertIn('event: complete',r.text)
         self.assertIn('consented_snapshot_only',self.prompts[0][0]['content']);self.assertIn('Synthetic reported concern',self.prompts[0][0]['content'])
         self.login();self.client.post(f'/api/dev/care/intakes/{second}/revoke',json={}).raise_for_status();self.login('receiver')
@@ -104,7 +104,7 @@ class CareJourneyTests(unittest.TestCase):
             patient.post(f'/api/dev/care/intakes/{identifier}/revoke',json={}).raise_for_status()
             yield 'MUST-NOT-APPEAR-AFTER-REVOCATION'
         self.tokens=tokens
-        with patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic fixture'}]):
+        with patch('dev_evidence_context.verify_local_evidence'),patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic fixture'}]):
             r=self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic'})
         self.assertIn('event: cancelled',r.text);self.assertNotIn('MUST-NOT-APPEAR',r.text)
         with self.engine.connect() as c:self.assertEqual(c.execute(text("SELECT status FROM dev_ai_messages WHERE thread_id=:id AND role='assistant'"),{'id':thread}).scalar(),'cancelled')
@@ -112,7 +112,7 @@ class CareJourneyTests(unittest.TestCase):
     def completed_intake_response(self,identifier):
         self.login('receiver')
         thread=self.client.post('/api/dev/intelligence/threads',json={'title':'Synthetic handoff','intake_id':identifier}).json()['id']
-        with patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Nonclinical synthetic fixture','text':'Test-owned fixture content','url':'https://example.org/test'}]):
+        with patch('dev_evidence_context.verify_local_evidence'),patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Nonclinical synthetic fixture','text':'Test-owned fixture content','url':'https://example.org/test'}]):
             self.assertIn('event: complete',self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic fixture question'}).text)
         response=self.client.get(f'/api/dev/intelligence/threads/{thread}').json()['messages'][-1]
         return thread,response
@@ -176,6 +176,6 @@ class CareJourneyTests(unittest.TestCase):
         def retrieved(*args):
             with self.engine.begin() as c:c.execute(text("UPDATE dev_care_intakes SET state='REVOKED' WHERE id=:id"),{'id':identifier})
             return [{'chunk_id':'fixture','title':'Synthetic fixture'}]
-        with patch('dev_knowledge.search_evidence',side_effect=retrieved):
+        with patch('dev_evidence_context.verify_local_evidence'),patch('dev_knowledge.search_evidence',side_effect=retrieved):
             result=self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic question'})
         self.assertIn('event: error',result.text);self.assertEqual(self.prompts,[])

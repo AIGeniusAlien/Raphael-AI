@@ -296,6 +296,8 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
         if token_provider is None and not (os.getenv('LLM_BASE_URL') and os.getenv('LLM_API_KEY') not in (None, '', 'EMPTY')):
             raise HTTPException(503, 'Configure a dedicated development LLM provider to stream responses.')
         from dev_knowledge import search_evidence
+        from dev_evidence_context import load_history, provider_history, verify_context
+        backend = "qdrant" if os.getenv("RAPHAEL_STREAM_EVIDENCE_BACKEND","sqlite") == "qdrant" else "sqlite"
         from dev_account import session_active
         from clinical_population import from_dob
         measurement_started=time.perf_counter()
@@ -311,7 +313,8 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             if body.attachment_ids:attachment_store.thread(c,identifier,user)
             if c.execute(text("SELECT 1 FROM dev_ai_messages WHERE thread_id=:id AND status='streaming'"), {'id': identifier}).first():
                 raise HTTPException(409, 'Stop or finish the current generation first.')
-            history = [dict(r) for r in c.execute(text("SELECT role,content FROM dev_ai_messages WHERE thread_id=:id AND status='complete' ORDER BY id DESC LIMIT 20"), {'id': identifier}).mappings()][::-1]
+            history_rows = load_history(c, identifier)
+            history = provider_history(history_rows)
             c.execute(text("INSERT INTO dev_ai_messages(thread_id,role,content,status,created_at,attachment_generation_id) VALUES (:id,'user',:v,'complete',:at,:g)"), {'id': identifier, 'v': body.content, 'at': now(),'g':generation})
             c.execute(text("INSERT INTO dev_ai_messages(thread_id,role,content,status,generation_id,model,created_at) VALUES (:id,'assistant','','streaming',:g,:m,:at)"), {'id': identifier, 'g': generation, 'm': model, 'at': now()})
             attachment_context=attachment_store.prepare(c,current_thread,user,body.attachment_ids,generation)
@@ -341,7 +344,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             c.execute(text('INSERT INTO dev_ai_context_snapshots(generation_id,snapshot) VALUES (:g,:v)'),{'g':generation,'v':json.dumps(context)})
         retrieval_started=time.perf_counter()
         try:
-            if os.getenv('RAPHAEL_STREAM_EVIDENCE_BACKEND','sqlite') == 'qdrant':
+            if backend == 'qdrant':
                 from curated_evidence import search
                 evidence = search(body.content[:1000],population=population)
             else:
@@ -357,7 +360,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
         measurements['retrieval_ms']=(time.perf_counter()-retrieval_started)*1000
         aliases={}
         model_evidence=evidence
-        if os.getenv('RAPHAEL_STREAM_EVIDENCE_BACKEND')=='qdrant':
+        if backend=='qdrant':
             aliases={'E'+str(index+1):item['chunk_id'] for index,item in enumerate(evidence)}
             # The model sees short registered labels,not incidental provenance hashes.
             model_evidence=[{**{key:item.get(key) for key in ('title','url','text','source_date','evidence_quality','freshness_status','source_type','jurisdiction')},'chunk_id':alias} for alias,item in zip(aliases,evidence)]
@@ -385,11 +388,16 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                     return
                 # Retrieval can take time: revoke/disable must prevent the initial
                 # provider transmission too, not just subsequent streamed deltas.
+                phase='evidence_eligibility'
                 with engine.connect() as c:
+                    c.exec_driver_sql('BEGIN')
                     thread_for(c, identifier, user)
                     attachment_store.history_access(c,current_thread,user)
                     if not session_active(c,request,user):
                         raise HTTPException(403, 'Account is inactive.')
+                    verify_context(c,user['tenant'],evidence,history_rows,backend=backend)
+                    if c.execute(text('SELECT status FROM dev_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation cancelled.')
+                phase='provider_stream'
                 provider_started=time.perf_counter()
                 source = iter(token_provider(messages,model) if token_provider else openai_tokens(messages,model,usage_callback=measurements.update))
                 for delta in source:
@@ -429,11 +437,15 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                     content=re.sub(r'\[([^\[\]]+)\]',lambda match:'['+aliases.get(match.group(1),match.group(1))+']',content)
                     yield event('canonical',{'text':content,'resolution':'registered_retrieved_labels_only'})
                 if os.getenv('RAPHAEL_VERIFY_CLAIMS')=='1':
-                    phase='claim_support'
+                    phase='evidence_eligibility'
                     with engine.connect() as c:
+                        c.exec_driver_sql('BEGIN')
                         thread_for(c,identifier,user)
                         attachment_store.history_access(c,current_thread,user)
                         if not session_active(c,request,user):raise HTTPException(401,'Session revoked.')
+                        verify_context(c,user['tenant'],evidence,history_rows,backend=backend)
+                        if c.execute(text('SELECT status FROM dev_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation cancelled.')
+                    phase='claim_support'
                     from rag.claim_support import screen_claims
                     report=screen_claims(content,evidence,population=population,model=model)
                     with engine.begin() as c:
@@ -448,20 +460,24 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                         attachment_store.history_access(c,current_thread,user)
                         if not session_active(c,request,user):raise HTTPException(401,'Session revoked.')
                 phase='completion_authorization'
-                with engine.connect() as c:
+                with engine.begin() as c:
+                    c.exec_driver_sql('BEGIN IMMEDIATE')
                     thread_for(c,identifier,user)
                     attachment_store.history_access(c,current_thread,user)
                     if not session_active(c,request,user):raise HTTPException(401,'Session revoked.')
                     if c.execute(text('SELECT status FROM dev_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation cancelled.')
+                    phase='evidence_eligibility'
+                    verify_context(c,user['tenant'],evidence,history_rows,backend=backend)
+                    c.execute(text("UPDATE dev_ai_messages SET content=:v,status='complete' WHERE generation_id=:g"),{'v':content,'g':generation})
                 status = 'complete'
                 yield event('complete', {'generation_id': generation, 'review_required': True, 'citation_check': 'retrieved_id_membership_only'})
             except GeneratorExit:
-                status = 'cancelled'
+                if status != 'complete':status = 'cancelled'
                 raise
             except Exception as error:
                 from rag.claim_support import ClaimScreenUnavailable
                 failure_code=phase+':'+(error.failure_code if isinstance(error,ClaimScreenUnavailable) else type(error).__name__)
-                yield event('error', {'detail': 'Generation failed or citation membership was invalid. Provisional text is not approved.','failure_code':failure_code})
+                yield event('error', {'detail': ('Reviewed evidence or historical context is no longer eligible. Start a new conversation or contact the development operator. Provisional text is not approved.' if failure_code=='evidence_eligibility:EvidenceContextUnavailable' else 'Generation failed or citation membership was invalid. Provisional text is not approved.'),'failure_code':failure_code})
             finally:
                 if source is not None and hasattr(source, 'close'):
                     try:
@@ -489,10 +505,15 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
 
     @router.post('/threads/{identifier}/assessment')
     def structured_assessment(identifier: int, body: Prompt, request: Request, user=Depends(ctx.clinician)):
+        from dev_evidence_context import load_history,provider_history,verify_context,EvidenceContextUnavailable
         with engine.begin() as c:
+            c.exec_driver_sql('BEGIN')
             record = thread_for(c, identifier, user)
             if body.attachment_ids or attachment_store.history_access(c,record,user):raise HTTPException(409,'Attachment-derived context is supported only in the reviewed streaming workflow. Start a clean thread for structured assessment.')
-            history = [dict(r) for r in c.execute(text("SELECT role,content FROM dev_ai_messages WHERE thread_id=:id AND status='complete' ORDER BY id DESC LIMIT 20"), {'id': identifier}).mappings()][::-1]
+            history_rows = load_history(c, identifier)
+            history = provider_history(history_rows)
+            try:verify_context(c,user['tenant'],[],history_rows)
+            except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Start a new conversation;no assessment request was made.') from None
             chart = []
             if record['patient_id']:
                 chart = [dict(r) for r in c.execute(text('SELECT kind,label,data,status FROM dev_chart_entries WHERE patient_id=:p ORDER BY id DESC LIMIT 20'), {'p': record['patient_id']}).mappings()]
@@ -512,6 +533,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
         except ValidationError:
             raise HTTPException(502, 'Assessment response failed schema validation.')
         with engine.begin() as c:
+            c.exec_driver_sql('BEGIN IMMEDIATE')
             # A clinical draft cannot persist after account deactivation, logout,
             # chart/intake revocation or attachment lineage review changes while
             # the external assessment generator was running.
@@ -519,6 +541,8 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             if not session_active(c,request,user):
                 raise HTTPException(401,'Session revoked before assessment persistence.')
             attachment_store.history_access(c,record,user)
+            try:verify_context(c,user['tenant'],[],history_rows)
+            except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Assessment not persisted.') from None
             # A generated differential is never promoted to the 'complete' conversational
             # context consumed by future AI generations. It is a separately
             # reviewable provisional artifact, not an adjudicated chart fact.

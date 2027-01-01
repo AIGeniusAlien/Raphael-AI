@@ -213,6 +213,7 @@ class DiscoveryInventoryAPITests(unittest.TestCase):
     def test_reactivated_trial_alias_cannot_report_as_approved(self):
         alias = self.intake({"url": "https://www.clinicaltrials.gov/ct2/show/NCT00000001"}, linked=False)
         self.approve(alias).raise_for_status()
+        hit = self.search()[0]
         source = self.intake(self.candidate("clinicaltrials", "gene_therapy", "NCT00000001"))
         self.approve(source).raise_for_status()
         changed = self.candidate("clinicaltrials", "gene_therapy", "NCT00000001",
@@ -223,6 +224,8 @@ class DiscoveryInventoryAPITests(unittest.TestCase):
             c.execute(text("UPDATE dev_evidence_sources SET status='approved' WHERE id=:id"), {"id": alias["id"]})
             c.execute(text("INSERT INTO dev_evidence_fts(chunk_id,title,body) SELECT ch.chunk_id,s.title,ch.body FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.id=:id"), {"id": alias["id"]})
         self.assert_inventory_blocked()
+        self.assertEqual(self.client.post(ROOT+"/search", json={"query": "violet"}).status_code, 409)
+        self.assertEqual(self.client.get(hit["citation_path"]).status_code, 409)
 
     def test_observation_budget_and_corrupt_latest_snapshot(self):
         source = self.intake(self.candidate("clinicaltrials", "gene_therapy", "NCT00000001"))
@@ -260,3 +263,15 @@ class DiscoveryInventoryAPITests(unittest.TestCase):
             self.assertEqual(valid.call_count, 2)
         with self.engine.connect() as c:
             self.assertEqual(c.execute(text("SELECT count(*) FROM dev_audit WHERE event='read_discovery_inventory'")).scalar(), 0)
+
+    def test_scoped_search_checks_matched_lineage_before_scope_excludes_deleted_snapshot(self):
+        linked = self.intake(self.candidate("clinicaltrials", "gene_therapy", "NCT00000001"))
+        self.approve(linked).raise_for_status()
+        hit = self.search("clinicaltrials", "gene_therapy")[0]
+        with self.engine.begin() as c:
+            c.execute(text("DELETE FROM dev_evidence_discovery WHERE source_id=:id"), {"id": linked["id"]})
+        response = self.client.post(ROOT+"/search", json={"query":"violet","discovery_scope":{
+            "provider":"clinicaltrials","topic":"gene_therapy"}})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertNotIn("results", response.json())
+        self.assertEqual(self.client.get(hit["citation_path"]).status_code, 409)

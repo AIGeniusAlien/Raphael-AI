@@ -739,3 +739,37 @@ test('aggregate and scope counts are withheld if a successful response is incons
   assert.match(c.elements.get('scope-summary').textContent,/inventory unavailable/);
   assert.equal(c.calls.filter(call=>call.path==='/api/dev/knowledge/status').length,0);
 });
+
+test('citation resolution clears prior content and rejects mismatched or out-of-order results',async()=>{
+  const hit=(id)=>({chunk_id:'chunk-'+id,source_id:id,source_version:1,title:'Synthetic '+id,
+    url:'https://example.org/synthetic-'+id,text:'Synthetic excerpt '+id,score:1,reviewed_by:'clinician',
+    content_sha256:'content-'+id,version_sha256:'version-'+id,freshness_status:'date_unknown'});
+  const hits=[hit(1),hit(2)];
+  const resolved=(h)=>({chunk_id:h.chunk_id,source_id:h.source_id,body:h.text,url:h.url,
+    version:1,reviewed_by:h.reviewed_by,content_sha256:h.content_sha256,version_sha256:h.version_sha256});
+  let firstReply=()=>({status:200,data:resolved(hits[0])}),secondReply=()=>({status:200,data:resolved(hits[1])});
+  const c=controller(false,path=>{
+    if(path.endsWith('/search'))return {status:200,data:{results:hits,normalization:{status:'disabled'},notice:'Synthetic'}};
+    if(path.endsWith('/chunk-1'))return firstReply();
+    if(path.endsWith('/chunk-2'))return secondReply();
+    throw Error('Unexpected path '+path);
+  });
+  await turn();c.elements.get('query').value='synthetic';
+  c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
+  const buttons=c.elements.get('results').children.map(section=>section.children.find(el=>el.tag==='button'));
+  const citation=c.elements.get('citation');
+  buttons[0].listeners.click();await turn();
+  assert.ok(texts(citation).includes(hits[0].text));
+  secondReply=()=>({status:409,data:{detail:'Integrity review required'}});
+  buttons[1].listeners.click();await turn();
+  assert.equal(citation.children.length,0);
+  secondReply=()=>({status:200,data:{...resolved(hits[1]),version_sha256:'different'}});
+  buttons[1].listeners.click();await turn();
+  assert.equal(citation.children.length,0);assert.match(c.elements.get('status').textContent,/no citation displayed/);
+  let finish;
+  firstReply=()=>new Promise(resolve=>{finish=resolve;});
+  secondReply=()=>({status:200,data:resolved(hits[1])});
+  buttons[0].listeners.click();await turn();buttons[1].listeners.click();await turn();
+  finish({status:200,data:resolved(hits[0])});await turn();
+  assert.ok(texts(citation).includes(hits[1].text));assert.ok(!texts(citation).includes(hits[0].text));
+});

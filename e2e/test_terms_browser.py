@@ -149,12 +149,25 @@ class TermsBrowserTests(unittest.TestCase):
                             # A damaged local fixture must not leave old approved counts or
                             # silently broaden the explicitly selected scope.
                             expect(page.locator('#coverage')).to_contain_text('1 approved chunks')
-                            page.locator('#scope-provider').select_option('clinicaltrials')
-                            page.locator('#scope-topic').select_option('gene_therapy')
+                            page.locator('#query').fill('quartz')
+                            page.locator('#search-form button').click()
+                            expect(page.locator('#results')).to_contain_text('Synthetic packet browser 1')
+                            page.get_by_role('button',name='Resolve stored citation and checksum').click()
+                            expect(page.locator('#citation')).to_contain_text('quartz marker')
                             fixture_engine=create_engine(url)
                             try:
                                 with fixture_engine.begin() as c:
                                     c.execute(text("UPDATE dev_evidence_fts SET body='altered synthetic index text'"))
+                                # Even without a scope, do not return a misleading empty
+                                # search or retain a prior hit when the index lost the match.
+                                with page.expect_response(lambda r:r.url==base+'/api/dev/knowledge/search') as damaged_search:
+                                    page.locator('#search-form button').click()
+                                self.assertEqual(damaged_search.value.status,409)
+                                expect(page.locator('#status')).to_contain_text('integrity review')
+                                expect(page.locator('#results')).to_be_empty()
+                                expect(page.locator('#citation')).to_be_empty()
+                                page.locator('#scope-provider').select_option('clinicaltrials')
+                                page.locator('#scope-topic').select_option('gene_therapy')
                                 with page.expect_response(lambda r:r.url==base+'/api/dev/knowledge/discovery/inventory') as damaged_inventory:
                                     page.locator('#refresh').click()
                                 self.assertEqual(damaged_inventory.value.status,409)

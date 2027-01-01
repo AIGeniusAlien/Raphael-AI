@@ -101,3 +101,23 @@ def clinvar_record_identity(url):
         return None
     identifier = (match.group(1) or match.group(2)).lstrip("0")
     return candidate_url("clinvar", identifier) if identifier else None
+
+
+def clinicaltrial_record_identity(url):
+    """Group exact NCT record paths for quarantine policy, not URL rewriting.
+
+    Recognize the fixed study path, legacy direct study path and exact API
+    record path on the ClinicalTrials.gov authority. Ignore presentation
+    query/fragment; never infer identity from searches, secondary identifiers,
+    condition pages, other hosts or nested URLs. No network IO.
+    """
+    parts = _direct_https_path(url)
+    if parts is None:
+        return None
+    host, path = parts
+    if host not in {"clinicaltrials.gov", "www.clinicaltrials.gov"}:
+        return None
+    match = re.fullmatch(r"/(?:study|ct2/show|api/v2/studies)/([Nn][Cc][Tt][0-9]{8})", path)
+    if match is None:
+        return None
+    return candidate_url("clinicaltrials", match.group(1).upper())

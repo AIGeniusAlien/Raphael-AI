@@ -298,9 +298,15 @@
       if(requirement.canonical_clinvar_url!==source.url)holder.appendChild(sourceLink(requirement.canonical_clinvar_url));
       if(requirement.approval_blocked)holder.appendChild(element('p','Ordinary approval is blocked for this source version. Submit a new authorized excerpt with current version-confirmed discovery at the canonical URL.','warning'));
     }
+    const trialRequirement=source.trial_quarantine_requirement;
+    if(trialRequirement?.requires_current_discovery_provenance){
+      holder.appendChild(element('p','Recorded trial metadata change requires discovery provenance at or after '+trialRequirement.minimum_metadata_observed_at+' for this exact NCT record. This is not a clinical safety, eligibility or efficacy finding.','warning'));
+      if(trialRequirement.canonical_trial_url!==source.url)holder.appendChild(sourceLink(trialRequirement.canonical_trial_url));
+      if(trialRequirement.approval_blocked)holder.appendChild(element('p','Ordinary approval is blocked for this source version. Submit and review a new authorized excerpt with current discovery at the canonical NCT URL.','warning'));
+    }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
-    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked) {
+    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked && !trialRequirement?.approval_blocked) {
       const label = element('label', undefined, 'checkbox');
       const checked = document.createElement('input'); checked.type = 'checkbox';
       label.appendChild(checked);
@@ -467,13 +473,14 @@
     const changed=oldHash!==item.metadata_sha256;
     const safetyConcern=provider==='pubmed'&&!!(item.linked_publication_notices_reported?.length||item.publication_type_concerns_reported?.length);
     const versionConcern=provider==='clinvar'&&!!item.vcv_accession_version_reported;
+    const trialConcern=provider==='clinicaltrials';
     const block=element('section');
     block.appendChild(element('h4','Compare with approved source version '+linked.version));
     block.appendChild(element('p',(changed?'Metadata fingerprint changed.':'Metadata fingerprint matches.')+
       ' This is not a content, rights, clinical currency or retraction finding.'));
     block.appendChild(element('p','Stored metadata SHA-256: '+oldHash,'meta'));
     const label=element('label',undefined,'checkbox'),check=element('input');check.type='checkbox';
-    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern also withdraws approved versions of the same PMID at recognized PubMed URLs and blocks ordinary reapproval.':versionConcern?'A confirmed changed ClinVar version observation also withdraws approved aliases of the same recognized variation and requires version-confirmed replacement.':'A new reviewed excerpt is required.')));
+    label.append(check,document.createTextNode(' Record this observation. If the metadata changed, revoke this exact approved version from active retrieval. '+(safetyConcern?'A recorded PubMed safety concern also withdraws approved versions of the same PMID at recognized PubMed URLs and blocks ordinary reapproval.':versionConcern?'A confirmed changed ClinVar version observation also withdraws approved aliases of the same recognized variation and requires version-confirmed replacement.':trialConcern?'A confirmed changed trial observation also withdraws approved aliases of the same recognized NCT record and requires a new review with current discovery at the canonical URL.':'A new reviewed excerpt is required.')));
     block.appendChild(label);
     const button=element('button','Record metadata comparison');button.type='button';button.disabled=true;
     let busy=false,recorded=false;
@@ -492,7 +499,7 @@
         await loadSources();
         if(generation!==expected)return;
         status(result.observation.outcome==='metadata_changed_quarantined'
-          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval across recognized PubMed URLs. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':versionConcern?'Submit a new version-confirmed authorized excerpt. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':'Submit and review a new authorized excerpt.')
+          ? 'Changed metadata recorded; approved version revoked from active retrieval. '+(safetyConcern?'Recorded PubMed safety concerns block ordinary reapproval across recognized PubMed URLs. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':versionConcern?'Submit a new version-confirmed authorized excerpt. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':trialConcern?'Submit and review a new authorized excerpt at the canonical NCT URL with current discovery. '+(result.identity_alias_withdrawals||0)+' additional approved versions withdrawn.':'Submit and review a new authorized excerpt.')
           : result.status!=='approved'
             ? 'Metadata comparison already recorded; this source is no longer approved for active retrieval.'
             : 'Metadata comparison recorded. Matching metadata does not establish content currency or clinical validity.');

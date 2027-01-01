@@ -251,7 +251,7 @@ for(const spec of [
         }
         assert.equal(path,'/api/dev/knowledge/sources/23/observations');
         assert.deepEqual(JSON.parse(options.body),{version_sha256:'d'.repeat(64),discovery_receipt:'a'.repeat(43),confirm_quarantine_if_changed:true});
-        return {status:200,data:{status:'revoked',identity_alias_withdrawals:spec.enriched?2:0,observation:{outcome:'metadata_changed_quarantined'}}};
+        return {status:200,data:{status:'revoked',identity_alias_withdrawals:spec.enriched||spec.provider==='clinicaltrials'?2:0,observation:{outcome:'metadata_changed_quarantined'}}};
       },[linked]);
       await turn();
       const read=descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review');
@@ -273,12 +273,13 @@ for(const spec of [
       compare=descendant(detail,el=>el.textContent==='Record metadata comparison');
       const block=descendant(detail,el=>el.tag==='section'&&(el.children||[]).some(child=>child.textContent==='Record metadata comparison'));
       if(spec.enriched)assert.ok(texts(block).some(text=>text.includes('withdraws approved aliases of the same recognized variation')));
+      if(spec.provider==='clinicaltrials')assert.ok(texts(block).some(text=>text.includes('withdraws approved aliases of the same recognized NCT record')));
       const confirmation=block.children.find(el=>el.tag==='label').children[0];
       compare.listeners.click();await turn();assert.equal(posts(),3);
       confirmation.checked=true;confirmation.listeners.change();
       compare.listeners.click();await turn();assert.equal(posts(),4);
       assert.match(c.elements.get('status').textContent,/revoked from active retrieval/);
-      if(spec.enriched)assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
+      if(spec.enriched||spec.provider==='clinicaltrials')assert.match(c.elements.get('status').textContent,/2 additional approved versions withdrawn/);
     }
   });
 }
@@ -581,5 +582,26 @@ test('inventory refresh failure never silently broadens selected scope',async()=
   c.elements.get('query').value='violet';
   c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
   assert.match(c.elements.get('status').textContent,/no unscoped fallback/);
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+});
+
+
+test('trial alias detail exposes canonical quarantine requirement and withholds ordinary approval',async()=>{
+  const canonical='https://clinicaltrials.gov/study/NCT00000001';
+  const alias={...concernSource,id:41,status:'pending',url:'https://www.clinicaltrials.gov/ct2/show/NCT00000001'};
+  const c=controller(false,(path)=>{
+    assert.equal(path,'/api/dev/knowledge/sources/41');
+    return {status:200,data:{...alias,trial_quarantine_requirement:{
+      canonical_trial_url:canonical,requires_current_discovery_provenance:true,
+      minimum_metadata_observed_at:'2026-12-31T01:00:00Z',approval_blocked:true}}};
+  },[alias]);
+  await turn();
+  c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+  const detail=c.elements.get('source-detail');
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===alias.url));
+  assert.ok(descendant(detail,el=>el.tag==='a'&&el.href===canonical));
+  assert.ok(texts(detail).some(text=>text.includes('Ordinary approval is blocked')));
+  assert.ok(texts(detail).some(text=>text.includes('not a clinical safety, eligibility or efficacy finding')));
+  assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
   assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
 });

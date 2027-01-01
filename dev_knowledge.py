@@ -24,8 +24,9 @@ from sqlalchemy import text
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
-from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity
+from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity, clinicaltrial_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
+from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
 from pubmed.topic_scope import (require_scope, snapshot_scope, inventory_template, empty_counts,
                                 MAX_LINKED_VERSIONS, SQL_SCOPE_FILTER)
 from pubmed.concern_review import (
@@ -110,6 +111,7 @@ def init_knowledge_schema(engine):
         init_terms(c)
         _reconcile_pubmed_alias_holds(c)
         _reconcile_clinvar_alias_requirements(c)
+        _reconcile_trial_alias_quarantines(c)
 
 
 def _now():
@@ -630,6 +632,90 @@ def _reconcile_clinvar_alias_requirements(c):
             _withdraw_clinvar_aliases(c, tenant, canonical, reconciled=True)
 
 
+def _trial_quarantine_floor(c, tenant, url):
+    """Newest explicitly recorded changed metadata for this exact NCT.
+
+    A lookup, pending receipt or routine unchanged comparison is not a hold.
+    Only immutable, validated quarantine lineage at the canonical URL counts.
+    Do not use reported registry status to infer medical harm or efficacy.
+    """
+    canonical = clinicaltrial_record_identity(url)
+    if canonical is None:
+        return None, None, set()
+    floor = None
+    hashes = set()
+    rows = c.execute(text(
+        "SELECT o.*,s.status AS source_status,s.version_sha256 AS source_version_sha256,"
+        "s.reviewed_at AS source_reviewed_at,d.snapshot_json AS original_snapshot_json,"
+        "d.snapshot_sha256 AS original_snapshot_sha256,u.tenant AS recorder_tenant "
+        "FROM dev_evidence_observations o JOIN dev_evidence_sources s ON s.id=o.source_id "
+        "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+        "LEFT JOIN dev_users u ON u.id=o.recorded_by "
+        "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined'"),
+        {"t": tenant, "u": canonical}).mappings()
+    try:
+        for row in rows:
+            candidate = _observation_json(row)["snapshot"]
+            original = _provenance({"snapshot_json": row["original_snapshot_json"],
+                                    "snapshot_sha256": row["original_snapshot_sha256"]})
+            if (row["source_status"] != "revoked" or not row["source_reviewed_at"]
+                    or row["recorder_tenant"] != tenant or original is None
+                    or row["version_sha256"] != row["source_version_sha256"]):
+                raise ValueError("Invalid trial quarantine lineage.")
+            at, digest = confirmed_trial_change(original, candidate, canonical, row["observed_at"])
+            if floor is None or at > floor:
+                floor, hashes = at, {digest}
+            elif at == floor:
+                hashes.add(digest)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored trial quarantine lineage requires integrity review.") from None
+    return canonical, floor, hashes
+
+
+def _trial_quarantine_requirement(c, current, provenance):
+    canonical, floor, hashes = _trial_quarantine_floor(c, current["tenant"], current["url"])
+    if canonical is None:
+        return None
+    blocked = floor is not None and not trial_replacement_matches(
+        current["url"], provenance, canonical, floor, hashes)
+    return {"canonical_trial_url": canonical, "requires_current_discovery_provenance": floor is not None,
+            "minimum_metadata_observed_at": floor.isoformat() if floor is not None else None,
+            "approval_blocked": blocked}
+
+
+def _withdraw_trial_aliases(c, tenant, canonical, *, actor_id=None, reconciled=False):
+    """Revoke only active noncanonical URLs of this tenant's exact NCT."""
+    if canonical is None or clinicaltrial_record_identity(canonical) != canonical:
+        raise ValueError("Canonical trial identity required.")
+    rows = c.execute(text(
+        "SELECT id,url FROM dev_evidence_sources WHERE tenant=:t AND status='approved' AND url!=:u"),
+        {"t": tenant, "u": canonical}).mappings().all()
+    count = 0
+    for row in rows:
+        if clinicaltrial_record_identity(row["url"]) != canonical:
+            continue
+        _withdraw_source(c, row["id"])
+        c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+                       "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
+                  {"t": tenant, "a": actor_id, "e": "trial_identity_quarantine_reconciled" if reconciled
+                   else "trial_identity_quarantine_withdrawal", "id": row["id"], "at": _now()})
+        count += 1
+    return count
+
+
+def _reconcile_trial_alias_quarantines(c):
+    """Apply previously confirmed quarantines to still-active aliases on startup."""
+    keys = set()
+    for row in c.execute(text("SELECT tenant,url FROM dev_evidence_sources WHERE status='approved'")).mappings():
+        canonical = clinicaltrial_record_identity(row["url"])
+        if canonical is not None and canonical != row["url"]:
+            keys.add((row["tenant"], canonical))
+    for tenant, canonical in keys:
+        _, floor, _ = _trial_quarantine_floor(c, tenant, canonical)
+        if floor is not None:
+            _withdraw_trial_aliases(c, tenant, canonical, reconciled=True)
+
+
 def _concern_reviews(c, concern, tenant):
     rows = c.execute(text(
         "SELECT v.*,u.username AS reviewed_by_username,u.tenant AS reviewer_tenant FROM dev_evidence_concern_reviews v "
@@ -948,6 +1034,7 @@ def install_knowledge(app, ctx):
             result = _source_json(current)
             result["safety_hold"] = _safety_hold(c, current, user)
             result["clinvar_version_requirement"] = _clinvar_version_requirement(c, current, _provenance(current))
+            result["trial_quarantine_requirement"] = _trial_quarantine_requirement(c, current, _provenance(current))
             ctx.audit(c, user, "read_evidence_source", "evidence_source", source_id)
             return result
 
@@ -974,6 +1061,9 @@ def install_knowledge(app, ctx):
             requirement = _clinvar_version_requirement(c, current, provenance)
             if requirement and requirement["approval_blocked"]:
                 raise HTTPException(409, "Reviewed or quarantined ClinVar metadata requires current EFetch version provenance at the exact canonical URL.")
+            trial_requirement = _trial_quarantine_requirement(c, current, provenance)
+            if trial_requirement and trial_requirement["approval_blocked"]:
+                raise HTTPException(409, "Recorded trial metadata change requires current discovery provenance at the exact canonical NCT URL.")
             # A positive concern follows the recognized PubMed record identity,
             # independently of the exact URL's immutable version history.
             if _pubmed_concerns(c, user["tenant"], current["url"]):
@@ -1149,6 +1239,9 @@ def install_knowledge(app, ctx):
                         c, user["tenant"], current["url"], actor_id=user["id"])
                 elif candidate["provider"] == "clinvar" and candidate["record"].get("vcv_accession_version_reported"):
                     alias_withdrawals = _withdraw_clinvar_aliases(
+                        c, user["tenant"], current["url"], actor_id=user["id"])
+                elif candidate["provider"] == "clinicaltrials":
+                    alias_withdrawals = _withdraw_trial_aliases(
                         c, user["tenant"], current["url"], actor_id=user["id"])
             ctx.audit(c, user, outcome, "evidence_source", source_id)
             recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "

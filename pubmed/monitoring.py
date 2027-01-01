@@ -37,7 +37,27 @@ def validated_metadata(snapshot):
     fingerprint = record.get("metadata_sha256")
     if fingerprint != sha256(canonical_json({k: v for k, v in record.items() if k != "metadata_sha256"})):
         raise ValueError("Metadata fingerprint mismatch.")
-    return identity, fingerprint, timestamp(snapshot.get("retrieved_at"))
+    observed_at = timestamp(snapshot.get("retrieved_at"))
+    # Enriched candidates issued after the origin-binding increment retain the
+    # exact initial discovery snapshot. Earlier historical snapshots without
+    # this optional field remain valid; their missing origin is not invented.
+    if "discovery_origin" in snapshot:
+        from pubmed.query_identity import exact_query
+        origin = snapshot["discovery_origin"]
+        if (provider != "clinvar" or not record.get("vcv_accession_version_reported")
+                or snapshot.get("query") != exact_query("clinvar", record["id"], version=True)
+                or not isinstance(origin, dict) or set(origin) != {"snapshot", "snapshot_sha256"}):
+            raise ValueError("Invalid ClinVar discovery origin.")
+        initial = origin["snapshot"]
+        if (not isinstance(initial, dict) or set(initial) != {"schema", "provider", "topic",
+                "query", "retrieved_at", "record", "verification"}
+                or origin["snapshot_sha256"] != sha256(canonical_json(initial))
+                or not isinstance(initial["query"], str) or not 0 < len(initial["query"]) <= 4000):
+            raise ValueError("Invalid discovery origin snapshot.")
+        initial_identity, _, initial_at = validated_metadata(initial)
+        if initial_identity != identity or initial["topic"] != snapshot.get("topic") or initial_at > observed_at:
+            raise ValueError("Discovery origin identity, topic or time mismatch.")
+    return identity, fingerprint, observed_at
 
 
 def compare_observation(original, candidate, last_observed_at=None):

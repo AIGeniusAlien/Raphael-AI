@@ -102,7 +102,7 @@ class ExactRegistryTests(unittest.TestCase):
         for provider,topic,record in records:
             cache=DiscoveryReceipts()
             data=registries.envelope(provider,topic,"Synthetic","exact",[record],[],"Synthetic")
-            issued=cache.issue(data,provider,topic,scope,1,observation_binding=binding)
+            issued=cache.issue(data,provider,topic,scope,1,expected_query=data["query"],observation_binding=binding)
             token=issued["records"][0]["discovery_receipt"]
             self.assertTrue(issued["observation_only"])
             for wrong in (None,(24,"a"*64),(23,"b"*64)):

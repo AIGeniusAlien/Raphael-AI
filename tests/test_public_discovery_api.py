@@ -1,5 +1,6 @@
 """Authenticated synthetic development integration for metadata-only discovery."""
 import os
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from sqlalchemy import text
@@ -58,6 +59,23 @@ class DiscoveryAPITests(unittest.TestCase):
             with self.engine.connect() as c:
                 self.assertEqual(c.execute(text("SELECT COUNT(*) FROM dev_evidence_chunks")).scalar(), 0)
                 self.assertEqual(c.execute(text("SELECT COUNT(*) FROM dev_audit WHERE event='clinicaltrials_bibliographic_discovery'")).scalar(), 1)
+
+    def test_mismatched_fixed_query_cannot_mint_or_stage_receipt(self):
+        for tick,(provider,topic,identifier,target) in enumerate((
+                ("pubmed","cardiology","123","pubmed.discovery.discover"),
+                ("clinvar","brca2","123","pubmed.research_registries.discover_clinvar"),
+                ("clinicaltrials","cardiology","NCT00000001","pubmed.research_registries.discover_trials")),1):
+            data=discovery(provider,topic,identifier)
+            data["query"]="Synthetic unrelated query"
+            with patch("dev_knowledge.time",SimpleNamespace(monotonic=lambda:tick*10)),patch.dict(
+                    os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch(
+                    target,new=AsyncMock(return_value=data)) as connector:
+                response=self.client.post("/api/dev/knowledge/discovery/"+provider,json={"specialty":topic})
+                connector.assert_awaited_once_with(topic,10)
+                self.assertEqual(response.status_code,503,response.text)
+                self.assertNotIn("Synthetic unrelated query",response.text)
+                self.assertNotIn("discovery_receipt",response.text)
+        self.assertEqual(self.client.get("/api/dev/knowledge/sources").json(),[])
 
     def test_session_revocation_during_read_discards_result(self):
         async def revoke(*args):

@@ -35,7 +35,7 @@ class DiscoveryTopicScopeTests(unittest.TestCase):
     def test_snapshot_requires_exact_identity_fingerprint_and_known_original_topic(self):
         cache = DiscoveryReceipts()
         data = discovery("clinvar", "hbb", "123", accession_reported="VCV000000123")
-        record = cache.issue(data, "clinvar", "hbb", ("synthetic", 1, "session"), 10)["records"][0]
+        record = cache.issue(data, "clinvar", "hbb", ("synthetic", 1, "session"), 10, expected_query=data["query"])["records"][0]
         snapshot = json.loads(cache.resolve(record["discovery_receipt"], ("synthetic", 1, "session"), record["url"]))
         self.assertEqual(snapshot_scope(snapshot, record["url"]), ("clinvar", "hbb"))
         with self.assertRaises(ValueError):

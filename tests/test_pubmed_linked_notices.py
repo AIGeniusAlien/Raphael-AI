@@ -111,8 +111,8 @@ class LinkedNoticeTests(unittest.TestCase):
                 "pubmed.discovery.efetch_pubmed_xml",new=AsyncMock(return_value=citation(group(relation("RetractionIn","456"))))):
             result=asyncio.run(recheck_pubmed_notices("123","genomic_medicine"))
         cache=DiscoveryReceipts();scope=("synthetic",1,"session");binding=(10,"a"*64)
-        with self.assertRaises(ValueError):cache.issue(result,"pubmed","genomic_medicine",scope,1)
-        issued=cache.issue(result,"pubmed","genomic_medicine",scope,1,observation_binding=binding)
+        with self.assertRaises(ValueError):cache.issue(result,"pubmed","genomic_medicine",scope,1,expected_query=result["query"])
+        issued=cache.issue(result,"pubmed","genomic_medicine",scope,1,expected_query=result["query"],observation_binding=binding)
         rec=issued["records"][0];token=rec["discovery_receipt"]
         for wrong in (None,(11,"a"*64),(10,"b"*64)):
             with self.assertRaises(ValueError):cache.resolve(token,scope,rec["url"],observation_binding=wrong)

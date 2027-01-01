@@ -14,7 +14,7 @@ class TrialQuarantineTests(unittest.TestCase):
         result["retrieved_at"] = f"2026-01-{day:02}T00:00:00Z"
         cache = DiscoveryReceipts()
         scope = ("alpha", 1, "synthetic-session")
-        record = cache.issue(result, "clinicaltrials", "gene_therapy", scope, 1)["records"][0]
+        record = cache.issue(result, "clinicaltrials", "gene_therapy", scope, 1,expected_query=result["query"])["records"][0]
         return json.loads(cache.resolve(record["discovery_receipt"], scope, record["url"]))
 
     def test_only_changed_newer_exact_metadata_establishes_floor(self):

@@ -10,6 +10,7 @@ from pubmed.client import esearch_clinvar, esummary_clinvar, efetch_clinvar_xml
 from pubmed.clinvar_version import expected_accession, version_reported
 from pubmed.provenance import candidate_url
 from pubmed.specialty_catalog import SPECIALTIES
+from pubmed.query_identity import exact_query
 
 CLINVAR_TOPICS = {
     "brca1": ("BRCA1 registry research", "BRCA1[gene]"),
@@ -133,7 +134,7 @@ async def recheck_clinvar(identifier, topic):
             or ("uids" in result and result["uids"] != [identifier])):
         raise ValueError("Exact ClinVar summary unavailable.")
     record = clinvar_record(identifier, result.get(identifier))
-    return envelope("clinvar", topic, label, "ClinVar ESummary exact variation " + identifier,
+    return envelope("clinvar", topic, label, exact_query("clinvar", identifier),
                     [record], [], CLINVAR_NOTICE + " Observation only; absence is not withdrawal or clearance.")
 
 
@@ -149,7 +150,7 @@ async def recheck_clinvar_version(identifier, topic):
     metadata.pop("metadata_sha256")
     metadata["vcv_accession_version_reported"] = version
     result["records"] = [fingerprint(metadata)]
-    result["query"] = "ClinVar ESummary + latest VCV EFetch exact variation " + identifier
+    result["query"] = exact_query("clinvar", identifier, version=True)
     result["retrieved_at"] = datetime.now(timezone.utc).isoformat()
     result["notice"] = CLINVAR_NOTICE + " VCV version reported by EFetch; matching version does not establish currency or clinical validity."
     return result
@@ -241,5 +242,5 @@ async def recheck_trials(identifier, topic):
         record = trial_record(study, expected_identifier=identifier)
     except (KeyError, TypeError, AttributeError, ValueError):
         raise ValueError("Exact ClinicalTrials.gov summary unavailable.") from None
-    return envelope("clinicaltrials", topic, label, "ClinicalTrials.gov exact NCT " + identifier,
+    return envelope("clinicaltrials", topic, label, exact_query("clinicaltrials", identifier),
                     [record], [], TRIAL_NOTICE + " Observation only; an unavailable record does not establish withdrawal.")

@@ -805,3 +805,36 @@ test('legacy receipt gap requires exact explicit review and damaged receipt does
     }
   }
 });
+
+test('ClinVar enriched source detail separates initial fixed discovery and exact version query',async()=>{
+  const url='https://www.ncbi.nlm.nih.gov/clinvar/variation/123/';
+  const linked={id:23,version:1,version_sha256:'d'.repeat(64),status:'pending',
+    title:'Synthetic candidate',url,org:'Synthetic',source_type:'fixture',tier:'D',
+    content:'Violet fixture',content_sha256:'e'.repeat(64),license_declaration:'Synthetic permission',
+    verification_notice:'Metadata only.',discovery_provenance:{provider:'clinvar',topic:'hbb',
+      retrieved_at:'2026-02-01T00:00:00Z',snapshot_sha256:'f'.repeat(64),
+      query:'ClinVar ESummary + latest VCV EFetch exact variation 123',
+      record:{id:'123',vcv_accession_version_reported:'VCV000000123.2',metadata_sha256:'b'.repeat(64)},
+      discovery_origin:{snapshot_sha256:'a'.repeat(64),snapshot:{query:'HBB[gene]',
+        retrieved_at:'2026-01-01T00:00:00Z'}}}};
+  for(const enriched of [true,false]){
+    const data=structuredClone(linked);
+    if(!enriched)delete data.discovery_provenance.discovery_origin;
+    const c=controller(false,(path)=>{
+      if(path==='/api/dev/knowledge/sources/23')return {status:200,data};
+      if(path==='/api/dev/knowledge/sources/23/observations')return {status:200,data:{count:0,observations:[]}};
+      throw Error('Unexpected '+path);
+    },[data]);
+    await turn();
+    const descendant=(node,predicate)=>predicate(node)?node:(node.children||[]).map(child=>descendant(child,predicate)).find(Boolean);
+    const button=descendant(c.elements.get('sources'),el=>el.textContent==='Read excerpt and review');
+    assert.ok(button);
+    button.listeners.click();await turn();
+    const rendered=texts(c.elements.get('source-detail'));
+    assert.ok(rendered.some(t=>t.includes('ClinVar ESummary + latest VCV EFetch exact variation 123')));
+    assert.equal(rendered.some(t=>t.includes('Initial fixed discovery query: HBB[gene]')),enriched);
+    assert.equal(rendered.some(t=>t.includes('Initial discovery retrieved 2026-01-01T00:00:00Z')),enriched);
+    assert.equal(rendered.some(t=>t.includes('Recorded metadata query:')),!enriched);
+    assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+  }
+});

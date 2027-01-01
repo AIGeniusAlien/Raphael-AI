@@ -123,7 +123,9 @@ class AssessmentDispatchTests(unittest.TestCase):
 
     def test_revocation_after_retrieval_blocks_first_draft(self):
         def retrieve(*args, **kwargs):
-            result = search_evidence(*args, **kwargs)
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("BEGIN")
+                result = search_evidence(*args, **kwargs, connection=connection)
             self.revoke()
             return result
         with patch("dev_knowledge.search_evidence", side_effect=retrieve):

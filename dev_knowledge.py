@@ -32,7 +32,7 @@ from pubmed.monitoring import compare_observation, monitor_summary, validated_me
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
 from pubmed.topic_scope import (require_scope, snapshot_scope, inventory_template, empty_counts,
                                 MAX_LINKED_VERSIONS, SQL_SCOPE_FILTER)
-from pubmed import review_receipts, quarantine_receipts
+from pubmed import review_receipts, quarantine_receipts, monitor_receipts
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
 )
@@ -122,6 +122,7 @@ def init_knowledge_schema(engine):
         execute_sqlite_script(c, SCHEMA)
         execute_sqlite_script(c, review_receipts.SCHEMA)
         _init_quarantine_receipts(c)
+        _init_monitor_receipts(c)
         from medical_terms import init_terms
         init_terms(c)
         _reconcile_pubmed_alias_holds(c)
@@ -332,13 +333,130 @@ def _monitor_state(source, provenance):
         raise HTTPException(409, "Stored metadata monitoring integrity check failed.") from None
 
 
-def _source_json(source, include_body=True):
+MONITOR_RECEIPT_ERROR = "Stored routine monitoring history requires integrity review; metadata currency not inferred."
+
+
+def _routine_values(c, source):
+    params = {"t": source["tenant"], "s": source["id"], "e": monitor_receipts.EVENT,
+              "r": monitor_receipts.RESOURCE, "limit": monitor_receipts.MAX_ROWS + 1}
+    count,size = c.execute(text("SELECT count(*),coalesce(sum(length(CAST(snapshot_json AS BLOB))),0) "
+        "FROM dev_evidence_observations WHERE source_id=:s AND outcome=:e"), params).one()
+    if count > monitor_receipts.MAX_ROWS or size > monitor_receipts.MAX_ROWS * monitor_receipts.MAX_SNAPSHOT_BYTES:
+        raise ValueError("Routine observation budget exceeded.")
+    rows = c.execute(text("SELECT o.*,u.tenant AS recorder_tenant FROM dev_evidence_observations o "
+        "LEFT JOIN dev_users u ON u.id=o.recorded_by WHERE o.source_id=:s AND o.outcome=:e ORDER BY o.id LIMIT :limit"),
+        params).mappings().all()
+    anchors = c.execute(text("SELECT id,tenant,actor_id,resource_id,created_at FROM dev_audit "
+        "WHERE tenant=:t AND resource_id=:s AND resource_type=:r AND event=:e ORDER BY id LIMIT :limit"),
+        params).mappings().all()
+    return monitor_receipts.observations(source, rows, anchors)
+
+
+def _routine_pins(c, source):
+    params = {"t":source["tenant"],"s":source["id"],"limit":monitor_receipts.MAX_ROWS + 1,
+              "bytes":monitor_receipts.MAX_RECEIPT_BYTES,"new":monitor_receipts.NEW,
+              "old":monitor_receipts.LEGACY,"r":monitor_receipts.RESOURCE}
+    receipts = c.execute(text("SELECT observation_id,source_id,tenant,receipt_sha256,"
+        "CASE WHEN length(CAST(receipt_json AS BLOB))<=:bytes THEN receipt_json ELSE NULL END AS receipt_json "
+        "FROM dev_evidence_monitor_receipts WHERE tenant=:t AND source_id=:s LIMIT :limit"),params).mappings().all()
+    markers = c.execute(text("SELECT id,tenant,event,actor_id,resource_id,created_at FROM dev_audit "
+        "WHERE tenant=:t AND resource_id=:s AND resource_type=:r AND event IN (:new,:old) LIMIT :limit"),
+        params).mappings().all()
+    return receipts,markers
+
+
+def _check_routine_history(c, source):
+    try:
+        values = _routine_values(c, source)
+        pins,markers = _routine_pins(c,source)
+        monitor_receipts.reconcile(values,pins,markers)
+    except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+        raise HTTPException(409,MONITOR_RECEIPT_ERROR) from None
+
+
+def _checked_monitor_state(c,source,provenance):
+    _check_routine_history(c,source)
+    return _monitor_state(source,provenance)
+
+
+def _insert_monitor_receipt(c,value,basis):
+    event = monitor_receipts.NEW if basis=="confirmed_observation" else monitor_receipts.LEGACY
+    actor = value["recorded_by"] if event==monitor_receipts.NEW else None
+    at = _now()
+    result = c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+        "VALUES(:t,:a,:e,:r,:s,:at)"),{"t":value["tenant"],"a":actor,"e":event,
+        "r":monitor_receipts.RESOURCE,"s":value["source_id"],"at":at})
+    marker = {"id":result.lastrowid,"tenant":value["tenant"],"event":event,"actor_id":actor,
+              "resource_id":value["source_id"],"created_at":at}
+    payload = monitor_receipts.completed(value,marker,basis)
+    raw,pin = monitor_receipts.encode(payload)
+    c.execute(text("INSERT INTO dev_evidence_monitor_receipts(observation_id,source_id,tenant,receipt_json,receipt_sha256) "
+        "VALUES(:o,:s,:t,:j,:h)"),{"o":value["observation_id"],"s":value["source_id"],
+        "t":value["tenant"],"j":raw,"h":pin})
+
+
+def _record_monitor_receipt(c,tenant,source_id):
+    # Called after the new observation and its original audit are inserted,
+    # but before commit. Never rewrite or implicitly re-pin earlier entries.
+    try:
+        source = _source(c,source_id,tenant)
+        values = _routine_values(c,source)
+        pins,markers = _routine_pins(c,source)
+        if not values:
+            raise ValueError("Missing routine observation.")
+        monitor_receipts.reconcile(values[:-1],pins,markers)
+        _insert_monitor_receipt(c,values[-1],"confirmed_observation")
+    except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+        raise HTTPException(409,MONITOR_RECEIPT_ERROR) from None
+
+
+def _init_monitor_receipts(c):
+    existed = c.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='dev_evidence_monitor_receipts'").scalar()
+    execute_sqlite_script(c,monitor_receipts.SCHEMA)
+    if existed:
+        return  # Never reconstruct a missing previously recorded receipt.
+    # A retained newer marker proves that this is not a virgin legacy table.
+    # Let startup/withdrawal remain available; affected source reads fail closed.
+    if c.execute(text("SELECT 1 FROM dev_audit WHERE event IN (:new,:old) "
+        "AND resource_type=:r LIMIT 1"),{"new":monitor_receipts.NEW,"old":monitor_receipts.LEGACY,
+        "r":monitor_receipts.RESOURCE}).scalar():
+        return
+    count,size = c.execute(text("SELECT count(*),coalesce(sum(length(CAST(snapshot_json AS BLOB))),0) "
+        "FROM dev_evidence_observations WHERE outcome=:e"),{"e":monitor_receipts.EVENT}).one()
+    if count>MAX_INVENTORY_OBSERVATIONS or size>MAX_INVENTORY_BYTES:
+        return
+    keys = c.execute(text("SELECT DISTINCT s.tenant,s.id FROM dev_evidence_sources s "
+        "JOIN dev_evidence_observations o ON o.source_id=s.id WHERE o.outcome=:e LIMIT :limit"),
+        {"e":monitor_receipts.EVENT,"limit":MAX_INVENTORY_VERSIONS+1}).all()
+    if len(keys)>MAX_INVENTORY_VERSIONS:
+        return
+    for tenant,source_id in keys:
+        try:
+            source = _source(c,source_id,tenant)
+            values = _routine_values(c,source)
+            # Check the legacy source version itself before pinning coherent
+            # historical observations; never manufacture a human review.
+            _checked_chunks(source)
+            _monitor_state(source,_provenance(source))
+        except (HTTPException,ValueError,TypeError,KeyError,RecursionError,OverflowError):
+            continue  # Unpinned damaged legacy history remains read-blocked.
+        # Savepoint prevents partial receipts/markers on any migration issue.
+        try:
+            with c.begin_nested():
+                for value in values:
+                    _insert_monitor_receipt(c,value,"legacy_audit_reconciled")
+        except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
+            continue
+
+
+def _source_json(c, source, include_body=True):
     result = {key: value for key, value in source.items() if key not in {
         "body", "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",
         "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
     provenance = _provenance(source)
     result["discovery_provenance"] = provenance
-    result["metadata_monitor"] = _monitor_state(source, provenance)
+    result["metadata_monitor"] = _checked_monitor_state(c, source, provenance)
     if include_body:
         result["content"] = source["body"]
     result["permission_attested"] = bool(result["permission_attested"])
@@ -475,7 +593,7 @@ def _check_source_lineage(c, source):
     try:
         identifiers = _check_all_chunks(c, source)
         snapshot = _provenance(source)
-        _monitor_state(source, snapshot)
+        _checked_monitor_state(c, source, snapshot)
         if snapshot is None:
             if source["last_observation_outcome"] is not None:
                 raise ValueError("Observation without original snapshot.")
@@ -1388,7 +1506,7 @@ def install_knowledge(app, ctx):
         _check_review_receipt(c, current)
         if not provenance or provenance.get("provider") not in allowed:
             raise HTTPException(409, "Exact checks require an approved source linked to the selected registry.")
-        _monitor_state(current, provenance)
+        _checked_monitor_state(c, current, provenance)
         try:
             identity, _, _ = validated_metadata(provenance)
             if identity[2] != current["url"]:
@@ -1470,7 +1588,7 @@ def install_knowledge(app, ctx):
                                   " WHERE s.tenant=:t ORDER BY s.id DESC"),
                              {"t": user["tenant"]}).mappings().all()
             ctx.audit(c, user, "list_evidence_sources", "evidence_source")
-            return [_source_json(dict(row), include_body=False) for row in rows]
+            return [_source_json(c, dict(row), include_body=False) for row in rows]
 
     def stage_source(c, body, request, user, *, include_body):
         """Existing immutable version contract, shared by single and packet intake."""
@@ -1490,7 +1608,7 @@ def install_knowledge(app, ctx):
         if existing is not None:
             current = _source(c, existing, user["tenant"])
             _check_all_chunks(c, current)
-            result = _source_json(current, include_body=include_body)
+            result = _source_json(c, current, include_body=include_body)
             result["deduplicated"] = True
             return result
         version = c.execute(text("SELECT COALESCE(MAX(version),0)+1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u"),
@@ -1510,7 +1628,7 @@ def install_knowledge(app, ctx):
             c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
                       {"id": chunk_id, "s": source_id, "o": ordinal, "b": chunk})
         ctx.audit(c, user, "intake_evidence_source", "evidence_source", source_id)
-        result = _source_json(_source(c, source_id, user["tenant"]), include_body=include_body)
+        result = _source_json(c, _source(c, source_id, user["tenant"]), include_body=include_body)
         result["deduplicated"] = False
         return result
 
@@ -1640,7 +1758,7 @@ def install_knowledge(app, ctx):
                     current = _source(c, item["source_id"], user["tenant"])
                     _check_all_chunks(c, current)
                     provenance = _provenance(current)
-                    _monitor_state(current, provenance)
+                    _checked_monitor_state(c, current, provenance)
                     if (current["version"] != item["version"] or
                             current["version_sha256"] != item["version_sha256"] or
                             current["snapshot_sha256"] != item["snapshot_sha256"] or
@@ -1661,7 +1779,7 @@ def install_knowledge(app, ctx):
         with engine.begin() as c:
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
-            result = _source_json(current)
+            result = _source_json(c, current)
             result["review_receipt"] = _review_receipt_status(c, current)
             result["safety_hold"] = _safety_hold(c, current, user)
             result["clinvar_version_requirement"] = _clinvar_version_requirement(c, current, _provenance(current))
@@ -1684,7 +1802,7 @@ def install_knowledge(app, ctx):
             if body is not None and body.version_sha256 is not None and body.version_sha256 != current["version_sha256"]:
                 raise HTTPException(409, "Review the exact source version first.")
             if provenance is not None:
-                _monitor_state(current, provenance)
+                _checked_monitor_state(c, current, provenance)
                 if (body is None or body.version_sha256 != current["version_sha256"]
                         or body.provenance_reviewed is not True):
                     raise HTTPException(409, "Review the exact excerpt, permission and discovery snapshot first.")
@@ -1735,7 +1853,7 @@ def install_knowledge(app, ctx):
             if provenance and provenance["provider"] == "clinvar" and provenance["record"].get("vcv_accession_version_reported"):
                 alias_withdrawals = _withdraw_clinvar_aliases(c, user["tenant"], current["url"], actor_id=user["id"])
             approved = _source(c, source_id, user["tenant"])
-            result = _source_json(approved)
+            result = _source_json(c, approved)
             result["review_receipt"] = _review_receipt_status(c, approved)
             result["identity_alias_withdrawals"] = alias_withdrawals
             return result
@@ -1790,7 +1908,7 @@ def install_knowledge(app, ctx):
             _withdraw_source(c, source_id)
             ctx.audit(c, user, "revoke_evidence_source", "evidence_source", source_id)
             try:
-                return _source_json(_source(c, source_id, user["tenant"]))
+                return _source_json(c, _source(c, source_id, user["tenant"]))
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise
@@ -1809,6 +1927,7 @@ def install_knowledge(app, ctx):
             count = c.execute(text("SELECT count(*) FROM dev_evidence_observations WHERE source_id=:s"),
                               {"s": source_id}).scalar()
             original = _provenance(current)
+            _checked_monitor_state(c, current, original)
             items = []
             for row in rows:
                 item = _observation_json(row)
@@ -1838,7 +1957,7 @@ def install_knowledge(app, ctx):
             if current["version_sha256"] != body.version_sha256 or current["snapshot_json"] is None:
                 raise HTTPException(409, "Select the exact discovery-linked source version.")
             original = _provenance(current)
-            _monitor_state(current, original)
+            _checked_monitor_state(c, current, original)
             try:
                 snapshot = receipts.resolve(body.discovery_receipt, receipt_scope(request, user), current["url"],
                                             observation_binding=(source_id, current["version_sha256"]))
@@ -1884,6 +2003,8 @@ def install_knowledge(app, ctx):
             ctx.audit(c, user, outcome, "evidence_source", source_id)
             if outcome == quarantine_receipts.EVENT:
                 _record_quarantine_receipt(c, user["tenant"], source_id)
+            else:
+                _record_monitor_receipt(c, user["tenant"], source_id)
             recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
                                       "JOIN dev_users u ON u.id=o.recorded_by WHERE o.id=:id"),
                                  {"id": observation_id}).mappings().one()

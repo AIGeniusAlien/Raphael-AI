@@ -23,7 +23,7 @@ const counts=(approved=0,pending=0,revoked=0,superseded=0)=>({approved,pending,r
 const inventory={clinical_coverage:false,external_connectors:'not invoked',manual_source_versions_by_status:counts(2),
   providers:topics.map(p=>({...p,topics:p.topics.map(t=>({...t,source_versions_by_status:counts(p.id==='clinvar'?1:0,1),
     approved_efetch_version_sources:p.id==='clinvar'?1:0}))}))};
-function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,data:inventory})) {
+function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,data:inventory}),termFixtures={}) {
   const elements = new Map(), calls = [];
   function node(tag) {
     return {
@@ -45,8 +45,8 @@ function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,
     '/api/dev/session':{username:'synthetic',tenant:'demo',role:'clinician'},
     '/api/dev/knowledge/sources':sources,
     '/api/dev/knowledge/status':{approved_chunks:0,source_versions_by_status:{},coverage:'None'},
-    '/api/dev/knowledge/terms':{terms:[]},
-    '/api/dev/knowledge/terms/coverage':{facets:[]},
+    '/api/dev/knowledge/terms':termFixtures.list||{terms:[]},
+    '/api/dev/knowledge/terms/coverage':termFixtures.coverage||{facets:[]},
     '/api/dev/knowledge/discovery/catalog':{enabled,providers:topics,resources:[]},
   };
   const context=vm.createContext({URL,document:{
@@ -604,4 +604,19 @@ test('trial alias detail exposes canonical quarantine requirement and withholds 
   assert.ok(texts(detail).some(text=>text.includes('not a clinical safety, eligibility or efficacy finding')));
   assert.equal(descendant(detail,el=>el.textContent==='Approve this version for local retrieval'),undefined);
   assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+});
+
+test('integrity-blocked terminology shows no coverage or review action for corrupt mapping',async()=>{
+  const term={id:42,source_id:3,source_version_sha256:'1'.repeat(64),content_sha256:'2'.repeat(64),
+    canonical:'Mapping requires integrity review',aliases:[],specialty:'Unavailable',kind:'other',status:'pending',
+    active_for_search:false,integrity_status:'integrity_review_required'};
+  const c=controller(false,()=>{throw Error('Unexpected request');},[],()=>({status:200,data:inventory}),
+    {list:{terms:[term],integrity_status:'integrity_review_required'},coverage:{facets:[],integrity_status:'integrity_review_required'}});
+  await turn();await turn();
+  assert.match(c.elements.get('term-coverage').textContent,/integrity review required/);
+  const rows=texts(c.elements.get('terms'));
+  assert.ok(rows.some(t=>t.includes('cannot be reviewed or expanded')));
+  assert.ok(rows.includes('Revoke term mapping'));
+  assert.ok(!rows.includes('Review term mapping'));
+  assert.ok(!rows.includes('Read bound source'));
 });

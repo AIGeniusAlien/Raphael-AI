@@ -6,6 +6,7 @@ This SQLite FTS5 backend is lexical search, not an embedding or hybrid model.
 """
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
 import ipaddress
 import os
@@ -320,7 +321,7 @@ def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]
 
 
-def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_provenance=False, discovery_scope=None):
+def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_provenance=False, discovery_scope=None, connection=None):
     """Return approved-current lexical matches with provenance and resolvable IDs.
 
     score is the fraction of query tokens in the chunk/title, not semantic
@@ -343,7 +344,7 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
         return []
     match = " OR ".join('"' + token + '"' for token in tokens)
     params["q"] = match
-    with engine.connect() as c:
+    with (nullcontext(connection) if connection is not None else engine.connect()) as c:
         rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
                               "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,dev_evidence_fts.body AS indexed_body,dev_evidence_fts.title AS indexed_title,bm25(dev_evidence_fts) AS lexical_rank" +
                               _OBSERVATION_COLUMNS + " FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
@@ -1279,10 +1280,15 @@ def install_knowledge(app, ctx):
                 raise HTTPException(422, "Select a fixed discovery provider and topic.") from None
             if body.use_terms:
                 raise HTTPException(422, "Discovery-scoped search cannot expand unscoped terminology.")
-        normalization = expand_query(engine,user["tenant"],body.query) if body.use_terms else {"query":body.query,"status":"disabled","mappings":[]}
-        results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k,
-                                  include_discovery_provenance=True, discovery_scope=scope)
         with engine.begin() as c:
+            # Alias selection and resulting retrieval share a durable SQLite
+            # snapshot. A concurrent revocation cannot interleave the two.
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            normalization = expand_query(engine,user["tenant"],body.query,connection=c) if body.use_terms else {"query":body.query,"status":"disabled","mappings":[]}
+            if normalization["status"] == "integrity_review_required":
+                raise HTTPException(409, "Stored terminology integrity requires review; no alias search was performed.")
+            results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k,
+                                      include_discovery_provenance=True, discovery_scope=scope, connection=c)
             ctx.audit(c, user, "search_evidence", "evidence_source")
         return {"results": results, "normalization": normalization, "retrieval_method": "sqlite_fts5_lexical",
                 "discovery_scope": {"provider": scope[0], "topic": scope[1]} if scope else None,

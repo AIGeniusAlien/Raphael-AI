@@ -63,3 +63,20 @@ medical accuracy. Curated external retrieval and fresh structured-assessment
 draft/critic dispatch need their own explicit current-eligibility contracts.
 Clinical specialty coverage, licensed approved corpus, independent clinical,
 privacy/security, native device and launch validations remain incomplete.
+
+
+## First CI and correction
+
+Initial candidate `3c0579d75f1834748165efe6c3c32f183f6b90c1`, run
+`53126742722`, regression job `164513950151`: 689 Python cases,
+one failure in the new search-to-dispatch test; 113 Node, 13 Chromium,
+six mobile-source checks and the other isolated gates passed. The failing
+fixture patched the module-level retrieval function that otherwise recursively
+opens its own read transaction, then inadvertently invoked the patched name
+while performing real retrieval. The endpoint correctly refused with 503,
+but this did not exercise the intended after-retrieval boundary. The corrected
+fixture supplies an explicit read transaction to the original function and
+asserts exactly one retrieval, exact retrieved source ID, and zero provider
+calls. The other four new integration tests passed. This is not evidence of
+a production fault or clinical validation. Fresh exact corrected CI is
+required; prior security jobs passed.

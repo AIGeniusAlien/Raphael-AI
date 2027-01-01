@@ -230,16 +230,25 @@ class RetrievalRoleIntegrationTests(unittest.TestCase):
         self.assertEqual(self.client.get(path).json()["messages"][-1]["status"],"failed")
 
     def test_revoked_between_retrieval_and_dispatch_never_calls_either_model(self):
+        retrieved=[]
         def retrieve_and_revoke(*args,**kwargs):
-            evidence=search_evidence(*args,**kwargs)
+            # Supplying the original retrieval function's connection avoids
+            # its recursive entry through the patched module-level name.
+            with self.engine.begin() as c:
+                c.exec_driver_sql("BEGIN")
+                evidence=search_evidence(*args,**kwargs,connection=c)
             self.assertTrue(evidence)
+            retrieved.append(evidence[0]["source_id"])
             self.revoke_source()
             return evidence
         for role,path in self.paths():
             self.make_current_source(role)
             self.login(role)
-            with patch("dev_knowledge.search_evidence",side_effect=retrieve_and_revoke):
+            with patch("dev_knowledge.search_evidence",side_effect=retrieve_and_revoke) as retrieval:
                 self.assert_eligibility_failure(self.ask(path),path)
+                retrieval.assert_called_once()
+            self.assertEqual(retrieved[-1],self.source_id)
+        self.assertEqual(len(retrieved),2)
         self.assertEqual(self.calls,[])
 
     def test_withdrawn_prior_version_blocks_followups_and_assessment_preserves_history(self):

@@ -308,19 +308,28 @@ def safety_check(chunks: List[Dict[str, Any]]) -> (bool, List[str]):
         notes.append("No Tier A evidence retrieved; output must be conservative and low-confidence.")
     return True, notes
 
-def format_evidence(chunks: List[Dict[str, Any]], max_chars: int = MAX_CONTEXT_CHARS) -> str:
-    blocks = []
+def select_assessment_evidence(chunks: List[Dict[str, Any]], max_chars: int):
+    """One whole-excerpt prefix for prompt, source gate and citation membership."""
+    blocks, selected = [], []
     total = 0
     for c in chunks:
         block = (
             f"[chunk_id={c['chunk_id']} | tier={c['tier']} | type={c['source_type']} | strength={c.get('evidence_strength')} | title={c['title']} | org={c.get('org')} | date={c.get('source_date')}]\n"
             f"{c['text']}\n"
         )
-        if total + len(block) > max_chars:
+        size = len(block) + (5 if blocks else 0)
+        candidate = selected + [c]
+        if (total + size > max_chars or len(candidate) > 12 or
+                len(json.dumps(candidate, ensure_ascii=True, allow_nan=False)) > 24000):
             break
+        selected.append(c)
         blocks.append(block)
-        total += len(block)
-    return "\n---\n".join(blocks)
+        total += size
+    return selected, "\n---\n".join(blocks)
+
+
+def format_evidence(chunks: List[Dict[str, Any]], max_chars: int = MAX_CONTEXT_CHARS) -> str:
+    return select_assessment_evidence(chunks, max_chars)[1]
 
 def enforce_citations(output_dict: dict, chunks: Optional[List[dict]] = None):
     allowed = {chunk["chunk_id"] for chunk in chunks} if chunks is not None else None
@@ -410,11 +419,14 @@ EVIDENCE:
 Return JSON only.
 """
 
-def raphael_generate(case_context: str, question: str, mode: str = "radiology", evidence_chunks: Optional[List[dict]] = None) -> dict:
-    chunks = retrieve_evidence(question, top_k=TOP_K) if evidence_chunks is None else evidence_chunks
+def raphael_generate(case_context: str, question: str, mode: str = "radiology", evidence_chunks: Optional[List[dict]] = None, boundary_check=None) -> dict:
+    retrieved = retrieve_evidence(question, top_k=TOP_K) if evidence_chunks is None else evidence_chunks
+    chunks, evidence_block = select_assessment_evidence(retrieved, MAX_CONTEXT_CHARS)
     ok, safety_notes = safety_check(chunks)
 
     if not ok:
+        if boundary_check is not None:
+            boundary_check(chunks)
         return {
             "problem_representation": "Insufficient evidence retrieved to safely generate a diagnostic output.",
             "ranked_differential": [],
@@ -432,14 +444,17 @@ def raphael_generate(case_context: str, question: str, mode: str = "radiology", 
             "safety_notes": safety_notes,
         }
 
-    evidence_block = format_evidence(chunks, MAX_CONTEXT_CHARS)
+    def dispatch(system, prompt):
+        if boundary_check is not None:
+            boundary_check(chunks)
+        return call_llm_json(system, prompt)
 
     # Draft
-    draft = call_llm_json(SYSTEM_PROMPT_RAPHAEL, build_user_prompt(mode, case_context, question, evidence_block))
+    draft = dispatch(SYSTEM_PROMPT_RAPHAEL, build_user_prompt(mode, case_context, question, evidence_block))
 
     # Critic pass
     def critique_draft(candidate):
-        result = call_llm_json(CRITIC_SYSTEM, build_critic_prompt(json.dumps(candidate), evidence_block))
+        result = dispatch(CRITIC_SYSTEM, build_critic_prompt(json.dumps(candidate), evidence_block))
         try:
             return Critique.model_validate(result).model_dump()
         except ValidationError:
@@ -449,7 +464,7 @@ def raphael_generate(case_context: str, question: str, mode: str = "radiology", 
     if not critique.get("ok", False):
         fixes = "\n".join(f"- {x}" for x in critique.get("required_fixes", []))
         regen_q = question + "\n\nSAFETY_FIXES_REQUIRED:\n" + fixes
-        draft = call_llm_json(SYSTEM_PROMPT_RAPHAEL, build_user_prompt(mode, case_context, regen_q, evidence_block))
+        draft = dispatch(SYSTEM_PROMPT_RAPHAEL, build_user_prompt(mode, case_context, regen_q, evidence_block))
         critique = critique_draft(draft)
         if not critique["ok"]:
             raise HTTPException(502, "Model critic did not approve the revised assessment.")
@@ -477,6 +492,8 @@ def raphael_generate(case_context: str, question: str, mode: str = "radiology", 
         if "ctpe" in q or "pulmonary embol" in q:
             draft["cant_miss"] = list(dict.fromkeys((draft.get("cant_miss") or []) + get_checklist("CTPE")))
 
+    if boundary_check is not None:
+        boundary_check(chunks)
     return draft
 
 # ───────────────── Startup
@@ -763,6 +780,28 @@ def search_docs(q: str = Query(..., min_length=2)):
     return list(rows)
 
 
+def development_assessment(*, tenant, boundary, **kwargs):
+    backend = os.getenv("RAPHAEL_EVIDENCE_BACKEND", "qdrant")
+    if backend not in ("sqlite", "qdrant"):
+        raise HTTPException(503, "Unsupported development evidence backend.")
+    if not tenant or boundary.tenant != tenant or boundary.engine is not engine:
+        raise HTTPException(403, "Authorized evidence scope is required.")
+    if not (LLM_BASE_URL and LLM_API_KEY and LLM_API_KEY != "EMPTY") or (backend == "qdrant" and not QDRANT_URL):
+        raise HTTPException(503, "Configure dedicated development LLM and evidence services before requesting assessments.")
+    try:
+        boundary.select_backend(backend)
+        boundary.before_retrieval()
+        if backend == "sqlite":
+            from dev_knowledge import search_evidence
+            kwargs["evidence_chunks"] = search_evidence(engine, tenant, kwargs["question"][:1000], top_k=TOP_K)
+        return raphael_generate(**kwargs, boundary_check=boundary.dispatch)
+    except HTTPException:
+        raise
+    except Exception:
+        # Never reflect provider errors, URLs or credentials to the portal.
+        raise HTTPException(503, "Development assessment services are unavailable.")
+
+
 if DEV_PORTAL:
     from dev_portal import install_dev_portal
 
@@ -790,26 +829,6 @@ if DEV_PORTAL:
         if request.url.scheme=="https":response.headers["Strict-Transport-Security"]="max-age=31536000"
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; frame-ancestors 'none'; base-uri 'self'"
         return response
-
-    def development_assessment(**kwargs):
-        tenant = kwargs.pop("tenant", None)
-        backend = os.getenv("RAPHAEL_EVIDENCE_BACKEND", "qdrant")
-        if backend not in ("sqlite", "qdrant"):
-            raise HTTPException(503, "Unsupported development evidence backend.")
-        if not (LLM_BASE_URL and LLM_API_KEY and LLM_API_KEY != "EMPTY") or (backend == "qdrant" and not QDRANT_URL):
-            raise HTTPException(503, "Configure dedicated development LLM and evidence services before requesting assessments.")
-        try:
-            if backend == "sqlite":
-                from dev_knowledge import search_evidence
-                if not tenant:
-                    raise HTTPException(403, "Authorized evidence scope is required.")
-                kwargs["evidence_chunks"] = search_evidence(engine, tenant, kwargs["question"][:1000], top_k=TOP_K)
-            return raphael_generate(**kwargs)
-        except HTTPException:
-            raise
-        except Exception:
-            # Never reflect provider errors, URLs or credentials to the portal.
-            raise HTTPException(503, "Development assessment services are unavailable.")
 
     portal_context = install_dev_portal(app, engine, assessment_generator=development_assessment)
     from dev_chart import install_chart

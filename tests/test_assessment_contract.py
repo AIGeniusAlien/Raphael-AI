@@ -58,3 +58,27 @@ class AssessmentContractTests(unittest.TestCase):
         self.assertIsNone(out["working_diagnosis"])
         self.assertEqual(out["ranked_differential"], [])
         self.assertIn("distinct sources", out["safety_notes"][0])
+
+    def test_omitted_excerpt_cannot_be_cited(self):
+        self.chunks.append(dict(self.chunks[0], chunk_id="fixture-3", doc_id="source-3"))
+        self.draft["ranked_differential"][0]["citations"] = ["fixture-3"]
+        limit = len(main.format_evidence(self.chunks[:3], 999999))
+        with patch.object(main, "MAX_CONTEXT_CHARS", limit), \
+             patch.object(main, "retrieve_evidence", return_value=self.chunks), \
+             patch.object(main, "call_llm_json", side_effect=[self.draft, {"ok": True}]) as provider:
+            with self.assertRaises(HTTPException) as raised:
+                main.raphael_generate("Synthetic context", "Synthetic question")
+        self.assertEqual(raised.exception.status_code, 502)
+        self.assertIn("chunk_id=fixture-2", provider.call_args_list[0].args[1])
+        self.assertNotIn("chunk_id=fixture-3", provider.call_args_list[0].args[1])
+
+    def test_budget_omission_does_not_satisfy_source_gate(self):
+        limit = len(main.format_evidence(self.chunks[:2], 999999))
+        with patch.object(main, "MAX_CONTEXT_CHARS", limit), \
+             patch.object(main, "MIN_SOURCES", 3), \
+             patch.object(main, "retrieve_evidence", return_value=self.chunks), \
+             patch.object(main, "call_llm_json") as provider:
+            result = main.raphael_generate("Synthetic context", "Synthetic question")
+        provider.assert_not_called()
+        self.assertEqual(result["evidence_used"], self.chunks[:2])
+        self.assertIn("distinct sources", result["safety_notes"][0])

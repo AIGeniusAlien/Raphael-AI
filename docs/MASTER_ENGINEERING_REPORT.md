@@ -61,3 +61,11 @@ Actual read-only five-case retrieval evaluation passed. Four elementary catalog-
 Actual run40431409326 at3fa993fa06e33264034a42c96889a629e933b2b9 reached the real HTTPS backend and simulator,but configured app launch crashed with NSInternalInconsistencyException in SwiftUI.UIKitNavigationBar:the visible top item belonged to another navigation bar. This prevented both hosted unit execution and authenticated UI login;the unconfigured UI case still passed. Actual xcresult summary reported1passed,2failed,0skipped,total3. It is not an8-test pass. MASTER_NATIVE_INITIAL_FAILURE.json preserves sanitized diagnostics.
 
 The main view does not push SwiftUI destinations;section navigation replaces the same WKWebView. The unnecessary main NavigationStack is replaced with a stable native section header/menu/settings control,retaining the privacy overlay and secure shared web session. The independent settings modal keeps its own stack. Actual remote rerun is required before calling this resolved.
+
+## 2027-01-01 reviewed structured-assessment dispatch candidate
+
+See [bounded dispatch and exact evidence lineage](JAN01_REVIEWED_ASSESSMENT_DISPATCH.md).
+Recovered PR #32 exact regression, scoped dependency audit, engineering
+watch, 32 native simulator cases and unsigned Release compile passed.
+Candidate requires fresh exact CI; no canonical acceptance promotion or
+clinical validation. Curated Qdrant eligibility remains a separate gap.

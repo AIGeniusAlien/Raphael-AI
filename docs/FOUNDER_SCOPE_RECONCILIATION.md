@@ -26,3 +26,11 @@ ULTIMATE_MASTER_PLATFORM section 0 and FULL_PLATFORM_ENGINEERING section 4 toget
 - **Release:** private synthetic investor demo first; clinical pilot and public distribution are distinct gates. No real patient data, public launch or autonomous clinical actions authorized.
 
 Source-derived list coverage tests passed locally (three tests). No new clinical behavior, role authorization, medical knowledge, specialty validation, or production release is claimed. Workflow acceptance requires integrated current-source evidence and independently assessed clinical/security/regulatory readiness. 
+
+## 2027-01-01 reviewed structured-assessment dispatch candidate
+
+See [bounded dispatch and exact evidence lineage](JAN01_REVIEWED_ASSESSMENT_DISPATCH.md).
+Recovered PR #32 exact regression, scoped dependency audit, engineering
+watch, 32 native simulator cases and unsigned Release compile passed.
+Candidate requires fresh exact CI; no canonical acceptance promotion or
+clinical validation. Curated Qdrant eligibility remains a separate gap.

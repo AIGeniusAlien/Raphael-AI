@@ -1,7 +1,10 @@
 import json
 import unittest
 
-from pubmed.packet_history import encode_manifest, verify_manifest, summary
+from pubmed.packet_history import (
+    encode_manifest, verify_manifest, summary, audit_resource, reconcile_history,
+    PINNED, LEGACY, LEGACY_RESOURCE, MAX_PACKET_HISTORY,
+)
 
 
 def item(id=1, **changes):
@@ -39,3 +42,28 @@ class PacketManifestTests(unittest.TestCase):
         parsed["schema"] = 2
         with self.assertRaises(ValueError):
             verify_manifest({**stored, "manifest_json": json.dumps(parsed)})
+
+class PacketAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.header = row([item(1), item(2)])
+        self.anchor = {"resource_id": self.header["id"], "actor_id": self.header["actor_id"],
+                       "resource_type": audit_resource(self.header["manifest_sha256"])}
+
+    def test_exact_anchor_distinguishes_legacy_without_fabricating_pin(self):
+        self.assertEqual(reconcile_history([self.header], [self.anchor]), {3: PINNED})
+        legacy = {**self.anchor, "resource_type": LEGACY_RESOURCE}
+        self.assertEqual(reconcile_history([self.header], [legacy]), {3: LEGACY})
+
+    def test_rehashed_valid_manifest_and_missing_or_duplicate_history_rejected(self):
+        reordered = row([item(2), item(1)])
+        self.assertEqual(verify_manifest(reordered), [item(2), item(1)])
+        for headers, anchors in (
+            ([reordered], [self.anchor]), ([], [self.anchor]), ([self.header], []),
+            ([self.header], [self.anchor, self.anchor]),
+            ([self.header], [{**self.anchor, "actor_id": 5}]),
+            ([self.header], [{**self.anchor, "resource_type": "unexpected"}]),
+            ([self.header] * (MAX_PACKET_HISTORY + 1), [self.anchor]),
+            ([self.header], [self.anchor] * (MAX_PACKET_HISTORY + 1)),
+        ):
+            with self.subTest(headers=len(headers), anchors=len(anchors)), self.assertRaises(ValueError):
+                reconcile_history(headers, anchors)

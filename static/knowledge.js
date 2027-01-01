@@ -479,7 +479,7 @@
       const response=await api('/knowledge/source-packets',{sources:packet,confirm_pending_only:true});
       if(generation!==expected)return;
       if(!validPacketId(response.packet_id)||!validPacketHash(response.manifest_sha256)||
-          response.auto_approved!==false||response.indexed!==false||!Array.isArray(response.results)||
+          response.intake_audit_status!=='exact_intake_audit_recorded'||response.auto_approved!==false||response.indexed!==false||!Array.isArray(response.results)||
           response.results.length!==count||!Number.isInteger(response.created_pending)||!Number.isInteger(response.deduplicated)||
           response.created_pending+response.deduplicated!==count||
           response.results.some((item,i)=>item.item!==i+1||!Number.isInteger(item.id)||item.id<1||
@@ -505,7 +505,11 @@
   }
   const validPacketId = value => Number.isSafeInteger(value)&&value>0;
   const validPacketHash = value => typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
-  const validPacketSummary = item => item && validPacketId(item.packet_id)&&validPacketHash(item.manifest_sha256)&&
+  const packetAuditLabels = {
+    exact_intake_audit_recorded:'Exact local intake audit recorded',
+    legacy_manifest_unpinned:'Legacy intake: original manifest digest was not separately recorded'
+  };
+  const validPacketSummary = item => item && typeof item.intake_audit_status==='string'&&Object.hasOwn(packetAuditLabels,item.intake_audit_status)&&validPacketId(item.packet_id)&&validPacketHash(item.manifest_sha256)&&
     validPacketId(item.submitted_by_account_id)&&typeof item.created_at==='string'&&Number.isInteger(item.item_count)&&item.item_count>=1&&item.item_count<=12&&
     Number.isInteger(item.created_pending)&&item.created_pending>=0&&Number.isInteger(item.deduplicated)&&item.deduplicated>=0&&
     item.created_pending+item.deduplicated===item.item_count&&item.auto_approved===false&&item.indexed===false;
@@ -527,7 +531,7 @@
     if(!data.packets.length)$('packet-history').append(element('p','No recorded intake packets on this page.'));
     for(const item of data.packets){
       const row=element('article');
-      row.append(element('p','Packet #'+item.packet_id+' · '+item.created_at+' · '+item.item_count+' source versions'));
+      row.append(element('p','Packet #'+item.packet_id+' · '+item.created_at+' · '+item.item_count+' source versions · '+packetAuditLabels[item.intake_audit_status]));
       const open=element('button','Inspect packet #'+item.packet_id);open.type='button';
       open.addEventListener('click',()=>action(()=>showPacketHistory(item)));
       row.append(open);$('packet-history').append(row);
@@ -541,7 +545,7 @@
     if(generation!==expected||view!==packetDetailView)return;
     const statuses=['pending','approved','revoked','superseded'];
     if(!validPacketSummary(data)||data.packet_id!==summary.packet_id||data.manifest_sha256!==summary.manifest_sha256||
-       data.item_count!==summary.item_count||data.submitted_by_account_id!==summary.submitted_by_account_id||data.created_at!==summary.created_at||
+       data.intake_audit_status!==summary.intake_audit_status||data.item_count!==summary.item_count||data.submitted_by_account_id!==summary.submitted_by_account_id||data.created_at!==summary.created_at||
        data.created_pending!==summary.created_pending||data.deduplicated!==summary.deduplicated||!Array.isArray(data.items)||data.items.length!==data.item_count||
        data.items.some((item,i)=>item.item!==i+1||!validPacketId(item.source_id)||!validPacketId(item.version)||
          !validPacketHash(item.version_sha256)||(item.snapshot_sha256!==null&&!validPacketHash(item.snapshot_sha256))||
@@ -552,7 +556,7 @@
       throw new Error('Unexpected or mismatched intake packet. No packet details displayed.');
     const detail=$('packet-history-detail');
     detail.append(element('h4','Packet #'+data.packet_id),element('p','Submitted by account #'+data.submitted_by_account_id+' · '+data.created_at),
-      element('p','Manifest SHA-256 '+data.manifest_sha256),
+      element('p','Manifest SHA-256 '+data.manifest_sha256),element('p',packetAuditLabels[data.intake_audit_status]),
       element('p','Historical intake only; current source status does not establish retrieval eligibility.'));
     for(const item of data.items){
       const row=element('article');row.append(element('h4',item.title),

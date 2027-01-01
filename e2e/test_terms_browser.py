@@ -123,6 +123,7 @@ class TermsBrowserTests(unittest.TestCase):
                             receipt=packet_response.value
                             self.assertEqual(receipt.status,200)
                             packet_record=receipt.json()
+                            self.assertEqual(packet_record['intake_audit_status'],'exact_intake_audit_recorded')
                             results=packet_record['results']
                             self.assertEqual([(r['status'],r['deduplicated']) for r in results],[('pending',False),('pending',False)])
                             expect(page.locator('#packet-results')).to_contain_text('pending individual review')
@@ -149,6 +150,7 @@ class TermsBrowserTests(unittest.TestCase):
                             expect(page.locator('#packet-history-detail')).to_contain_text('at intake: pending · current status: approved')
                             expect(page.locator('#packet-history-detail')).to_contain_text('at intake: pending · current status: pending')
                             expect(page.locator('#packet-history-detail')).to_contain_text(packet_record['manifest_sha256'])
+                            expect(page.locator('#packet-history-detail')).to_contain_text('Exact local intake audit recorded')
                             page.locator('#packet-history-detail button').first.click()
                             expect(page.locator('#source-detail')).to_contain_text('Synthetic packet browser 1')
 

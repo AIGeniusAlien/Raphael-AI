@@ -26,7 +26,11 @@ from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
 from pubmed.excerpt_integrity import chunks as _chunks, version_digest, chunk_id as excerpt_chunk_id, verified_chunks, verify_chunk
 from pubmed.intake_packet import validate_packet, MAX_PACKET_ITEMS, MAX_PACKET_WIRE_BYTES
-from pubmed.packet_history import encode_manifest, verify_manifest, summary as packet_summary, MAX_HISTORY_PAGE, STATUS as PACKET_STATUS
+from pubmed.packet_history import (
+    encode_manifest, verify_manifest, summary as packet_summary, MAX_HISTORY_PAGE,
+    STATUS as PACKET_STATUS, MAX_PACKET_HISTORY, INTAKE_EVENT, PINNED as PACKET_PINNED,
+    audit_resource as packet_audit_resource, reconcile_history as reconcile_packet_history,
+)
 from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity, clinicaltrial_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
@@ -1673,6 +1677,22 @@ def install_knowledge(app, ctx):
             # Never reflect malformed submitted excerpts, URLs or receipt values.
             raise HTTPException(422, "Invalid source packet; check required fields and individual permission attestations.") from None
 
+    def checked_packet_history(c, tenant):
+        # Inspect lightweight tenant membership across pages, including erased
+        # packet rows and duplicate/missing audit events. Only the requested page
+        # and detail read the serialized manifests; no automatic repair.
+        params = {"t": tenant, "limit": MAX_PACKET_HISTORY + 1, "event": INTAKE_EVENT}
+        headers = c.execute(text("SELECT id,actor_id,CASE WHEN length(CAST(manifest_sha256 AS BLOB))=64 "
+                                 "THEN manifest_sha256 ELSE NULL END AS manifest_sha256 "
+                                 "FROM dev_evidence_source_packets WHERE tenant=:t LIMIT :limit"), params).mappings().all()
+        anchors = c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=100 "
+                                 "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit "
+                                 "WHERE tenant=:t AND event=:event LIMIT :limit"), params).mappings().all()
+        try:
+            return reconcile_packet_history(headers, anchors)
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(409, "Stored packet intake audit integrity requires review.") from None
+
     @router.post("/source-packets")
     def intake_packet(request: Request, user=Depends(ctx.clinician), body: SourcePacketIn=Depends(read_packet)):
         from dev_account import session_active
@@ -1686,6 +1706,9 @@ def install_knowledge(app, ctx):
             c.exec_driver_sql("BEGIN IMMEDIATE")
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
+            membership = checked_packet_history(c, user["tenant"])
+            if len(membership) >= MAX_PACKET_HISTORY:
+                raise HTTPException(409, "Local packet history limit reached; no packet changes committed.")
             results = []
             manifest_items = []
             for index, item in enumerate(body.sources):
@@ -1716,10 +1739,10 @@ def install_knowledge(app, ctx):
             # Catch session expiry across the entire bounded write, not just entry.
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
-            ctx.audit(c, user, "intake_evidence_source_packet", "evidence_source_packet", packet_id)
+            ctx.audit(c, user, INTAKE_EVENT, packet_audit_resource(digest), packet_id)
             count = sum(not item["deduplicated"] for item in results)
             return {"packet_id": packet_id, "manifest_sha256": digest, "created_at": created_at,
-                    "results": results, "created_pending": count, "deduplicated": len(results) - count,
+                    "intake_audit_status": PACKET_PINNED, "results": results, "created_pending": count, "deduplicated": len(results) - count,
                     "auto_approved": False, "indexed": False,
                     "notice": "New versions are pending; existing identical versions retain their prior status. Each version requires individual review."}
 
@@ -1737,11 +1760,13 @@ def install_knowledge(app, ctx):
             c.exec_driver_sql("BEGIN IMMEDIATE")
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
+            membership = checked_packet_history(c, user["tenant"])
             rows = c.execute(text("SELECT * FROM dev_evidence_source_packets WHERE tenant=:t "
                 + ("AND id<:before " if before is not None else "") + "ORDER BY id DESC LIMIT :limit"),
                 {"t": user["tenant"], "before": before, "limit": MAX_HISTORY_PAGE + 1}).mappings().all()
             page = rows[:MAX_HISTORY_PAGE]
-            results = [packet_summary(row, checked_manifest(row)) for row in page]
+            results = [packet_summary(row, checked_manifest(row)) |
+                       {"intake_audit_status": membership[row["id"]]} for row in page]
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             ctx.audit(c, user, "list_evidence_source_packets", "evidence_source_packet")
@@ -1756,6 +1781,7 @@ def install_knowledge(app, ctx):
             c.exec_driver_sql("BEGIN IMMEDIATE")
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
+            membership = checked_packet_history(c, user["tenant"])
             row = c.execute(text("SELECT * FROM dev_evidence_source_packets WHERE id=:id AND tenant=:t"),
                             {"id": packet_id, "t": user["tenant"]}).mappings().first()
             if row is None:
@@ -1780,7 +1806,7 @@ def install_knowledge(app, ctx):
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             ctx.audit(c, user, "read_evidence_source_packet", "evidence_source_packet", packet_id)
-            return {**packet_summary(row, items), "items": results,
+            return {**packet_summary(row, items), "intake_audit_status": membership[packet_id], "items": results,
                     "notice": "Recorded and current source status only; not a clinical or retrieval eligibility determination."}
 
     @router.get("/sources/{source_id}")

@@ -6,7 +6,7 @@ from tests import test_dev_knowledge as fixture
 from tests import test_public_discovery_api as discovery_fixture
 from tests.test_intake_packet_api import manual
 from dev_knowledge import init_knowledge_schema
-from pubmed.packet_history import encode_manifest
+from pubmed.packet_history import encode_manifest, PINNED, LEGACY, LEGACY_RESOURCE, INTAKE_EVENT
 
 ROOT = "/api/dev/knowledge/source-packets"
 
@@ -141,3 +141,60 @@ class PacketHistoryTests(unittest.TestCase):
             self.assertEqual(c.execute(text("SELECT count(*) FROM dev_evidence_source_packets")).scalar(),21)
             self.assertEqual(c.execute(text("SELECT count(*) FROM dev_evidence_sources")).scalar(),1)
         self.assertEqual(self.client.get(ROOT,params={"before":0}).status_code,422)
+
+    def test_rehashed_same_tenant_membership_and_removed_packet_fail_closed(self):
+        first = self.submit([manual(), manual(2)])
+        second = self.submit([manual(3)])
+        self.assertEqual(first["intake_audit_status"], PINNED)
+        self.assertEqual(self.detail(first["packet_id"])["intake_audit_status"], PINNED)
+        with self.engine.begin() as c:
+            p = c.execute(text("SELECT * FROM dev_evidence_source_packets WHERE id=:i"),
+                          {"i": first["packet_id"]}).mappings().one()
+            original = dict(p)
+            import json
+            items = json.loads(p["manifest_json"])["items"]
+            manifest, digest = encode_manifest(p["id"],p["tenant"],p["actor_id"],p["created_at"],items[::-1])
+            c.execute(text("UPDATE dev_evidence_source_packets SET manifest_json=:m,manifest_sha256=:h WHERE id=:i"),
+                      {"m":manifest,"h":digest,"i":p["id"]})
+        self.assertEqual(self.client.get(ROOT).status_code, 409)
+        self.assertEqual(self.client.get(f"{ROOT}/{first['packet_id']}").status_code, 409)
+        self.assertEqual(self.client.post(ROOT,json={"sources":[manual(4)],"confirm_pending_only":True}).status_code,409)
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_source_packets SET manifest_json=:m,manifest_sha256=:h WHERE id=:i"),
+                      {"m":original["manifest_json"],"h":original["manifest_sha256"],"i":original["id"]})
+            c.execute(text("DELETE FROM dev_evidence_source_packets WHERE id=:i"),{"i":first["packet_id"]})
+        # The disappeared packet must not turn into an apparently complete page
+        # or an ordinary not-found response; even the newer page is affected.
+        self.assertEqual(self.client.get(ROOT,params={"before":second["packet_id"]}).status_code,409)
+        self.assertEqual(self.client.get(f"{ROOT}/{first['packet_id']}").status_code,409)
+        self.login("outsider","beta")
+        self.assertEqual(self.history()["packets"],[])
+        self.submit([manual(4)])
+
+    def test_legacy_audit_is_explicit_and_not_re_pinned_on_restart(self):
+        packet = self.submit([manual()])
+        identifier = packet["packet_id"]
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_audit SET resource_type=:r WHERE event=:e AND resource_id=:i"),
+                      {"r":LEGACY_RESOURCE,"e":INTAKE_EVENT,"i":identifier})
+        init_knowledge_schema(self.engine)
+        self.assertEqual(self.detail(identifier)["intake_audit_status"],LEGACY)
+        self.assertEqual(self.history()["packets"][0]["intake_audit_status"],LEGACY)
+        newer = self.submit([manual(2)])
+        self.assertEqual([p["intake_audit_status"] for p in self.history()["packets"]],[PINNED,LEGACY])
+        with self.engine.begin() as c:
+            c.execute(text("DELETE FROM dev_audit WHERE event=:e AND resource_id=:i"),
+                      {"e":INTAKE_EVENT,"i":newer["packet_id"]})
+        self.assertEqual(self.client.get(ROOT).status_code,409)
+        self.assertEqual(self.client.get(f"{ROOT}/{newer['packet_id']}").status_code,409)
+
+    def test_packet_limit_preserves_read_and_individual_source_review(self):
+        packet = self.submit([manual()])
+        with patch("dev_knowledge.MAX_PACKET_HISTORY",1):
+            self.assertEqual(self.detail(packet["packet_id"])["intake_audit_status"],PINNED)
+            self.assertEqual(self.client.post(ROOT,json={"sources":[manual(2)],"confirm_pending_only":True}).status_code,409)
+        with self.engine.connect() as c:
+            self.assertEqual(c.execute(text("SELECT count(*) FROM dev_evidence_sources")).scalar(),1)
+            self.assertEqual(c.execute(text("SELECT count(*) FROM dev_evidence_source_packets")).scalar(),1)
+        self.approve(packet["results"][0]["id"])
+        self.assertEqual({hit["source_id"] for hit in self.search()},{packet["results"][0]["id"]})

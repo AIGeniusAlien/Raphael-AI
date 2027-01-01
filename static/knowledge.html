@@ -82,7 +82,18 @@
         <label for="content">Authorized source excerpt, maximum 200,000 characters</label><textarea id="content" required minlength="10" maxlength="200000" rows="10"></textarea>
         <label class="checkbox"><input id="permission" type="checkbox" required> I attest that this supplied excerpt may be stored and used here. This declaration is not independent legal verification.</label>
         <button type="submit">Save pending source version</button>
+        <button id="packet-add" type="button">Add excerpt to intake packet</button>
       </form>
+      <section aria-labelledby="packet-title">
+        <h3 id="packet-title">Pending intake packet</h3>
+        <p>Collect up to 12 individually permission-attested excerpts, including bound discovery candidates. The queue stays in this page only; receipts may expire. Save as one transaction. No source is approved by this action.</p>
+        <p id="packet-count" aria-live="polite">No queued excerpts.</p>
+        <div id="packet-list"></div>
+        <label class="checkbox"><input id="packet-confirm" type="checkbox" disabled> Save these exact queued excerpts as pending versions; review each source individually afterward.</label>
+        <button id="packet-save" type="button" disabled>Save pending intake packet</button>
+        <button id="packet-clear" type="button" disabled>Clear intake packet</button>
+        <div id="packet-results" aria-live="polite"></div>
+      </section>
     </section>
   </main>
 </body>

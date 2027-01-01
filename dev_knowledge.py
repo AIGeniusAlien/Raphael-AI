@@ -26,6 +26,7 @@ from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
 from pubmed.excerpt_integrity import chunks as _chunks, version_digest, chunk_id as excerpt_chunk_id, verified_chunks, verify_chunk
+from pubmed.intake_packet import validate_packet, MAX_PACKET_ITEMS, MAX_PACKET_WIRE_BYTES
 from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity, clinicaltrial_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
@@ -183,6 +184,12 @@ class SourceIn(BaseModel):
         return value
 
 
+class SourcePacketIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sources: list[SourceIn] = Field(min_length=1, max_length=MAX_PACKET_ITEMS)
+    confirm_pending_only: StrictBool
+
+
 class SourceReviewIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -246,6 +253,16 @@ def _checked_chunk(source, expected, ordinal, body, identifier):
         verify_chunk(source, expected, ordinal, body, identifier)
     except (ValueError, TypeError, KeyError):
         raise HTTPException(409, "Stored excerpt chunk integrity requires review.") from None
+
+
+def _check_all_chunks(c, source):
+    expected = _checked_chunks(source)
+    stored = c.execute(text("SELECT ordinal,body,chunk_id FROM dev_evidence_chunks "
+                            "WHERE source_id=:s ORDER BY ordinal"), {"s": source["id"]}).mappings().all()
+    if len(stored) != len(expected):
+        raise HTTPException(409, "Stored excerpt chunk count requires review.")
+    for chunk in stored:
+        _checked_chunk(source, expected, chunk["ordinal"], chunk["body"], chunk["chunk_id"])
 
 
 def _provenance(row):
@@ -993,50 +1010,113 @@ def install_knowledge(app, ctx):
             ctx.audit(c, user, "list_evidence_sources", "evidence_source")
             return [_source_json(dict(row), include_body=False) for row in rows]
 
+    def stage_source(c, body, request, user, *, include_body):
+        """Existing immutable version contract, shared by single and packet intake."""
+        values = body.model_dump(mode="json", exclude={"discovery_receipt"})
+        digest = hashlib.sha256(body.content.encode()).hexdigest()
+        snapshot = None
+        if body.discovery_receipt is not None:
+            try:
+                snapshot = receipts.resolve(body.discovery_receipt, receipt_scope(request, user), body.url)
+            except ValueError:
+                raise HTTPException(409, "Discovery receipt expired, unavailable or mismatched; repeat discovery.") from None
+        # Preserve legacy manual-source hashes. A linked version binds the
+        # exact server-observed snapshot plus supplied excerpt and rights.
+        version_hash = version_digest(values, sha256(snapshot) if snapshot is not None else None)
+        existing = c.execute(text("SELECT id FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version_sha256=:h"),
+                             {"t": user["tenant"], "u": body.url, "h": version_hash}).scalar()
+        if existing is not None:
+            current = _source(c, existing, user["tenant"])
+            _check_all_chunks(c, current)
+            result = _source_json(current, include_body=include_body)
+            result["deduplicated"] = True
+            return result
+        version = c.execute(text("SELECT COALESCE(MAX(version),0)+1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u"),
+                            {"t": user["tenant"], "u": body.url}).scalar()
+        row = c.execute(text("INSERT INTO dev_evidence_sources(tenant,url,version,title,body,content_sha256,version_sha256,"
+                             "license_declaration,permission_attested,tier,source_type,org,jurisdiction,source_date,"
+                             "evidence_strength,status,created_by,created_at) VALUES "
+                             "(:t,:url,:v,:title,:content,:h,:vh,:license_declaration,1,:tier,:source_type,:org,:jurisdiction,"
+                             ":source_date,:evidence_strength,'pending',:uid,:at)"),
+                        dict(values, t=user["tenant"], v=version, h=digest, vh=version_hash, uid=user["id"], at=_now()))
+        source_id = row.lastrowid
+        if snapshot is not None:
+            c.execute(text("INSERT INTO dev_evidence_discovery(source_id,snapshot_json,snapshot_sha256) VALUES (:s,:j,:h)"),
+                      {"s": source_id, "j": snapshot, "h": sha256(snapshot)})
+        for ordinal, chunk in enumerate(_chunks(body.content)):
+            chunk_id = excerpt_chunk_id(user["tenant"], body.url, version_hash, ordinal, chunk)
+            c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
+                      {"id": chunk_id, "s": source_id, "o": ordinal, "b": chunk})
+        ctx.audit(c, user, "intake_evidence_source", "evidence_source", source_id)
+        result = _source_json(_source(c, source_id, user["tenant"]), include_body=include_body)
+        result["deduplicated"] = False
+        return result
+
     @router.post("/sources")
     def intake(body: SourceIn, request: Request, user=Depends(ctx.clinician)):
         from dev_account import session_active
-        values = body.model_dump(mode="json", exclude={"discovery_receipt"})
-        digest = hashlib.sha256(body.content.encode()).hexdigest()
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
-            snapshot = None
-            if body.discovery_receipt is not None:
+            return stage_source(c, body, request, user, include_body=True)
+
+    async def read_packet(request: Request):
+        # Bound the wire payload before parsing, including chunked requests.
+        declared = request.headers.get("content-length")
+        if declared is not None:
+            try:
+                length = int(declared)
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(422, "Invalid packet length.") from None
+            if length > MAX_PACKET_WIRE_BYTES:
+                raise HTTPException(413, "Source packet exceeds the request size limit.")
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > MAX_PACKET_WIRE_BYTES:
+                raise HTTPException(413, "Source packet exceeds the request size limit.")
+            raw.extend(part)
+        try:
+            return SourcePacketIn.model_validate_json(raw)
+        except (ValueError, TypeError):
+            # Never reflect malformed submitted excerpts, URLs or receipt values.
+            raise HTTPException(422, "Invalid source packet; check required fields and individual permission attestations.") from None
+
+    @router.post("/source-packets")
+    def intake_packet(request: Request, user=Depends(ctx.clinician), body: SourcePacketIn=Depends(read_packet)):
+        from dev_account import session_active
+        if body.confirm_pending_only is not True:
+            raise HTTPException(422, "Explicitly confirm pending-only source intake.")
+        try:
+            validate_packet([item.model_dump(mode="json") for item in body.sources])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            results = []
+            for index, item in enumerate(body.sources):
                 try:
-                    snapshot = receipts.resolve(body.discovery_receipt, receipt_scope(request, user), body.url)
-                except ValueError:
-                    raise HTTPException(409, "Discovery receipt expired, unavailable or mismatched; repeat discovery.") from None
-            # Preserve legacy manual-source hashes. A linked version binds the
-            # exact server-observed snapshot plus supplied excerpt and rights.
-            version_hash = version_digest(values, sha256(snapshot) if snapshot is not None else None)
-            existing = c.execute(text("SELECT id FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version_sha256=:h"),
-                                 {"t": user["tenant"], "u": body.url, "h": version_hash}).scalar()
-            if existing is not None:
-                result = _source_json(_source(c, existing, user["tenant"]))
-                result["deduplicated"] = True
-                return result
-            version = c.execute(text("SELECT COALESCE(MAX(version),0)+1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u"),
-                                {"t": user["tenant"], "u": body.url}).scalar()
-            row = c.execute(text("INSERT INTO dev_evidence_sources(tenant,url,version,title,body,content_sha256,version_sha256,"
-                                 "license_declaration,permission_attested,tier,source_type,org,jurisdiction,source_date,"
-                                 "evidence_strength,status,created_by,created_at) VALUES "
-                                 "(:t,:url,:v,:title,:content,:h,:vh,:license_declaration,1,:tier,:source_type,:org,:jurisdiction,"
-                                 ":source_date,:evidence_strength,'pending',:uid,:at)"),
-                            dict(values, t=user["tenant"], v=version, h=digest, vh=version_hash, uid=user["id"], at=_now()))
-            source_id = row.lastrowid
-            if snapshot is not None:
-                c.execute(text("INSERT INTO dev_evidence_discovery(source_id,snapshot_json,snapshot_sha256) VALUES (:s,:j,:h)"),
-                          {"s": source_id, "j": snapshot, "h": sha256(snapshot)})
-            for ordinal, chunk in enumerate(_chunks(body.content)):
-                chunk_id = excerpt_chunk_id(user["tenant"], body.url, version_hash, ordinal, chunk)
-                c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
-                          {"id": chunk_id, "s": source_id, "o": ordinal, "b": chunk})
-            ctx.audit(c, user, "intake_evidence_source", "evidence_source", source_id)
-            result = _source_json(_source(c, source_id, user["tenant"]))
-            result["deduplicated"] = False
-            return result
+                    staged = stage_source(c, item, request, user, include_body=False)
+                except HTTPException as exc:
+                    if exc.status_code == 409:
+                        # No earlier staged item or audit survives a later failure.
+                        raise HTTPException(409, f"Source packet item {index + 1} requires integrity or discovery review; no packet changes committed.") from None
+                    raise
+                results.append({key: staged[key] for key in (
+                    "id", "url", "title", "status", "version", "version_sha256", "deduplicated"
+                )} | {"item": index + 1, "discovery_linked": staged["discovery_provenance"] is not None})
+            # Catch session expiry across the entire bounded write, not just entry.
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            ctx.audit(c, user, "intake_evidence_source_packet", "evidence_source")
+            count = sum(not item["deduplicated"] for item in results)
+            return {"results": results, "created_pending": count, "deduplicated": len(results) - count,
+                    "auto_approved": False, "indexed": False,
+                    "notice": "New versions are pending; existing identical versions retain their prior status. Each version requires individual review."}
 
     @router.get("/sources/{source_id}")
     def source(source_id: int, user=Depends(ctx.clinician)):
@@ -1100,13 +1180,7 @@ def install_knowledge(app, ctx):
                         raise ValueError("Older or conflicting registry metadata.")
                 except (ValueError, TypeError):
                     raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
-            expected = _checked_chunks(current)
-            stored = c.execute(text("SELECT ordinal,body,chunk_id FROM dev_evidence_chunks "
-                                    "WHERE source_id=:s ORDER BY ordinal"), {"s": source_id}).mappings().all()
-            if len(stored) != len(expected):
-                raise HTTPException(409, "Stored excerpt chunk count requires review.")
-            for chunk in stored:
-                _checked_chunk(current, expected, chunk["ordinal"], chunk["body"], chunk["chunk_id"])
+            _check_all_chunks(c, current)
             c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT ch.chunk_id FROM dev_evidence_chunks ch "
                            "JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.url=:u)"),
                       {"t": user["tenant"], "u": current["url"]})

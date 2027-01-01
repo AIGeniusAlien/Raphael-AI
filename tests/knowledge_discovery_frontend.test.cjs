@@ -41,6 +41,13 @@ function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,
     el.disabled=/\bdisabled(?=\s|>)/.test(match[0]);
     elements.set(match[2],el);
   }
+  const sourceForm=elements.get('source-form');
+  sourceForm.reportValidity=()=>true;
+  sourceForm.reset=()=>{
+    for(const id of ['title','url','org','license','content','source-date','strength'])elements.get(id).value='';
+    elements.get('jurisdiction').value='Unspecified';elements.get('source-type').value='manually_supplied_excerpt';
+    elements.get('tier').value='D';elements.get('permission').checked=false;
+  };
   const routes={
     '/api/dev/session':{username:'synthetic',tenant:'demo',role:'clinician'},
     '/api/dev/knowledge/sources':sources,
@@ -49,7 +56,7 @@ function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,
     '/api/dev/knowledge/terms/coverage':termFixtures.coverage||{facets:[]},
     '/api/dev/knowledge/discovery/catalog':{enabled,providers:topics,resources:[]},
   };
-  const context=vm.createContext({URL,document:{
+  const context=vm.createContext({URL,TextEncoder,document:{
     getElementById(id){assert.ok(elements.has(id),id);return elements.get(id);},
     createElement:node,createTextNode:value=>({textContent:value}),
   },fetch:async(path,options)=>{
@@ -619,4 +626,65 @@ test('integrity-blocked terminology shows no coverage or review action for corru
   assert.ok(rows.includes('Revoke term mapping'));
   assert.ok(!rows.includes('Review term mapping'));
   assert.ok(!rows.includes('Read bound source'));
+});
+
+function fillPacketExcerpt(c,n,{bound=false}={}) {
+  const set=(id,value)=>{c.elements.get(id).value=value;};
+  if(!bound){set('title','Synthetic packet '+n);set('url','https://example.org/packet-'+n);}
+  set('org','Synthetic fixture');set('jurisdiction','Unspecified');set('source-type','manually_supplied_excerpt');
+  set('tier','D');set('license','Test-owned synthetic permission only.');
+  set('content','Synthetic nonclinical evidence fixture '+n);
+  c.elements.get('permission').checked=true;
+}
+test('packet queues manual and discovery-linked excerpts locally, then submits exact pending-only packet once',async()=>{
+  let finish;
+  const pending=new Promise(done=>{finish=done;});
+  const candidate={...result,receipt_ttl_seconds:900,records:[{...result.records[0],discovery_receipt:'a'.repeat(43)}]};
+  const c=controller(true,(path,options)=>{
+    if(path.endsWith('/discovery/clinicaltrials'))return {status:200,data:candidate};
+    assert.equal(path,'/api/dev/knowledge/source-packets');return pending;
+  });
+  await turn();
+  fillPacketExcerpt(c,1);c.elements.get('packet-add').listeners.click();await turn();
+  assert.equal(c.calls.filter(x=>x.options.method==='POST').length,0);
+  assert.match(c.elements.get('packet-count').textContent,/1 of 12/);
+  c.select('clinicaltrials');c.submit();await turn();
+  c.elements.get('discovery-results').children[0].children.find(n=>n.textContent==='Bind metadata to authorized excerpt').listeners.click();await turn();
+  fillPacketExcerpt(c,2,{bound:true});c.elements.get('packet-add').listeners.click();await turn();
+  assert.match(c.elements.get('packet-count').textContent,/2 of 12/);
+  assert.ok(!texts(c.elements.get('packet-list')).includes('a'.repeat(43)));
+  c.elements.get('packet-save').listeners.click();await turn();
+  assert.equal(c.calls.filter(x=>x.path.endsWith('/source-packets')).length,0);
+  c.elements.get('packet-confirm').checked=true;c.elements.get('packet-confirm').listeners.change();
+  c.elements.get('packet-save').listeners.click();await turn();
+  c.elements.get('packet-save').listeners.click();await turn();
+  const requests=c.calls.filter(x=>x.path.endsWith('/source-packets'));assert.equal(requests.length,1);
+  const payload=JSON.parse(requests[0].options.body);
+  assert.equal(payload.confirm_pending_only,true);assert.equal(payload.sources.length,2);
+  assert.equal(payload.sources[0].permission_attested,true);assert.equal(payload.sources[0].discovery_receipt,undefined);
+  assert.equal(payload.sources[1].discovery_receipt,'a'.repeat(43));
+  assert.equal(payload.sources[1].url,candidate.records[0].url);
+  assert.equal(c.elements.get('packet-clear').disabled,true);
+  finish({status:200,data:{results:payload.sources.map((x,i)=>({id:i+1,item:i+1,title:x.title,version:1,status:'pending',deduplicated:false})),
+    created_pending:2,deduplicated:0,auto_approved:false,indexed:false}});
+  await turn();await turn();
+  assert.match(c.elements.get('packet-count').textContent,/No queued/);
+  assert.match(c.elements.get('status').textContent,/2 new pending versions/);
+  assert.ok(texts(c.elements.get('packet-results')).some(t=>t.includes('pending individual review')));
+});
+test('failed packet keeps queued excerpts, duplicate URL blocks, session loss clears queue',async()=>{
+  let code=409;
+  const c=controller(false,()=>({status:code,data:{detail:'Synthetic packet conflict'}}));
+  await turn();fillPacketExcerpt(c,1);c.elements.get('packet-add').listeners.click();await turn();
+  fillPacketExcerpt(c,1);c.elements.get('packet-add').listeners.click();await turn();
+  assert.match(c.elements.get('status').textContent,/one version/);
+  assert.match(c.elements.get('packet-count').textContent,/1 of 12/);
+  c.elements.get('packet-confirm').checked=true;c.elements.get('packet-confirm').listeners.change();
+  c.elements.get('packet-save').listeners.click();await turn();
+  assert.match(c.elements.get('packet-count').textContent,/1 of 12/);
+  assert.match(c.elements.get('status').textContent,/conflict/);
+  code=401;c.elements.get('packet-save').listeners.click();await turn();
+  assert.equal(c.elements.get('workspace').hidden,true);
+  assert.match(c.elements.get('packet-count').textContent,/No queued/);
+  assert.equal(c.elements.get('packet-list').children.length,0);
 });

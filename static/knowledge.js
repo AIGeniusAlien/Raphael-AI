@@ -6,6 +6,7 @@
   let scopeProviders = [], manualCounts = null, inventoryAvailable = false;
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   let selectedReceipt = null;
+  let packet = [], packetBusy = false;
   let loadedSources = [];
   function clearBinding() {
     selectedReceipt = null;
@@ -58,7 +59,7 @@
         $('scope-topic').replaceChildren();$('scope-topic').disabled=true;$('scope-summary').textContent='';
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
-        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();updateDiscoveryControls();
+        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();$('source-form').reset();packet=[];packetBusy=false;$('packet-results').replaceChildren();$('packet-confirm').checked=false;renderPacket();updateDiscoveryControls();
       }
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the fields and source permissions.');
     }
@@ -376,18 +377,86 @@
     }
     status(`${data.notice} Alias normalization: ${data.normalization.status}.`);
   }
-  async function intake() {
-    const expected = generation;
-    const source = await api('/knowledge/sources', {
+  function intakePayload() {
+    return {
       title: $('title').value.trim(), url: $('url').value.trim(), org: $('org').value.trim(),
       jurisdiction: $('jurisdiction').value.trim(), source_type: $('source-type').value.trim(),
       tier: $('tier').value, evidence_strength: $('strength').value || null,
       source_date: $('source-date').value || null, license_declaration: $('license').value.trim(),
-      content: $('content').value, permission_attested: $('permission').checked,
+      content: $('content').value, permission_attested: $('permission').checked === true,
       ...(selectedReceipt ? {discovery_receipt:selectedReceipt} : {}),
-    });
+    };
+  }
+  function resetIntake() {$('source-form').reset();clearBinding();}
+  function renderPacket() {
+    $('packet-count').textContent=packet.length ? packet.length+' of 12 excerpts queued locally; not stored or indexed.' : 'No queued excerpts.';
+    $('packet-confirm').disabled=packetBusy||!packet.length;
+    $('packet-save').disabled=packetBusy||!packet.length||!$('packet-confirm').checked;
+    $('packet-clear').disabled=packetBusy||!packet.length;
+    $('packet-add').disabled=packetBusy||packet.length>=12;
+    $('packet-list').replaceChildren();
+    for(const [index,item] of packet.entries()) {
+      const row=element('article'), detail=element('details');
+      row.append(element('h4',item.title),element('p',item.url),
+        element('p',item.discovery_receipt?'Discovery-linked; receipt may expire.':'Manual excerpt; no discovery metadata.'));
+      detail.append(element('summary','Inspect exact queued excerpt and permission'),
+        element('p',item.org+' · '+item.source_type+' · tier '+item.tier+' · '+(item.source_date||'Date unknown')),
+        element('p',item.license_declaration),element('pre',item.content));
+      row.append(detail);
+      const remove=element('button','Remove queued excerpt');remove.type='button';remove.disabled=packetBusy;
+      remove.addEventListener('click',()=>{if(packetBusy)return;packet.splice(index,1);$('packet-confirm').checked=false;renderPacket();});
+      row.append(remove);$('packet-list').append(row);
+    }
+  }
+  function enqueueExcerpt() {
+    if(packetBusy)return;
+    if(!$('source-form').reportValidity())return;
+    const item=intakePayload();
+    if(!item.permission_attested||item.content.trim().length<10||item.license_declaration.length<8)
+      throw new Error('Supply the excerpt and its own permission attestation before queuing.');
+    if(new URL(item.url).protocol!=='https:')throw new Error('Use a public HTTPS source URL.');
+    if(packet.length>=12)throw new Error('A packet can contain at most 12 excerpts.');
+    if(packet.some(previous=>new URL(previous.url).href===new URL(item.url).href))
+      throw new Error('Queue only one version of a source URL per packet.');
+    const next=[...packet,item];
+    if(new TextEncoder().encode(JSON.stringify(next)).length>600000)throw new Error('Packet exceeds the combined 600,000-byte limit.');
+    packet=next;$('packet-confirm').checked=false;$('packet-results').replaceChildren();
+    resetIntake();renderPacket();status('Excerpt queued locally. Nothing has been stored or indexed.');
+  }
+  async function savePacket() {
+    if(packetBusy||!packet.length||!$('packet-confirm').checked)return;
+    const expected=generation, count=packet.length;
+    packetBusy=true;renderPacket();
+    try {
+      const response=await api('/knowledge/source-packets',{sources:packet,confirm_pending_only:true});
+      if(generation!==expected)return;
+      if(response.auto_approved!==false||response.indexed!==false||!Array.isArray(response.results)||
+          response.results.length!==count||!Number.isInteger(response.created_pending)||!Number.isInteger(response.deduplicated)||
+          response.created_pending+response.deduplicated!==count||
+          response.results.some((item,i)=>item.item!==i+1||!Number.isInteger(item.id)||item.id<1||
+            typeof item.deduplicated!=='boolean'||!['pending','approved','revoked','superseded'].includes(item.status)||
+            (!item.deduplicated&&item.status!=='pending'))||
+          response.results.filter(item=>item.deduplicated).length!==response.deduplicated)
+        throw new Error('Unexpected packet response. Refresh source versions before retrying; queue retained.');
+      packet=[];$('packet-confirm').checked=false;renderPacket();$('packet-results').replaceChildren();
+      for(const item of response.results){
+        const row=element('article');row.append(element('h4',item.title),
+          element('p','Version '+item.version+' · '+item.status+(item.deduplicated?' · identical existing version':' · pending individual review')));
+        const review=element('button','Open source version');review.type='button';
+        review.addEventListener('click',()=>action(()=>showSource(item.id)));row.append(review);$('packet-results').append(row);
+      }
+      await loadSources();
+      if(generation!==expected)return;
+      status(response.created_pending+' new pending versions saved; '+response.deduplicated+' identical existing versions unchanged. No automatic approval or indexing.');
+    } finally {
+      if(generation===expected){packetBusy=false;renderPacket();}
+    }
+  }
+  async function intake() {
+    const expected = generation;
+    const source = await api('/knowledge/sources', intakePayload());
     if (generation !== expected) return;
-    $('source-form').reset(); clearBinding();
+    resetIntake();
     await loadSources(); await showSource(source.id);
     status(source.deduplicated ? 'Identical immutable version already exists; no duplicate was created.' : 'Pending version saved. Read the excerpt and explicitly review it before retrieval.');
   }
@@ -652,6 +721,11 @@
     $('discovery-provider').addEventListener('change',selectDiscoveryProvider);
     $('discovery-specialty').addEventListener('change',()=>{discoveryView++;$('discovery-results').replaceChildren();});
     $('clear-provenance').addEventListener('click', clearBinding);
+    $('packet-add').addEventListener('click',()=>action(enqueueExcerpt));
+    $('packet-confirm').addEventListener('change',renderPacket);
+    $('packet-save').addEventListener('click',()=>action(savePacket));
+    $('packet-clear').addEventListener('click',()=>{if(packetBusy)return;packet=[];$('packet-confirm').checked=false;renderPacket();});
+    renderPacket();
     $('scope-provider').addEventListener('change',()=>{clearSearch();selectScopeProvider();});
     $('scope-topic').addEventListener('change',()=>{clearSearch();updateScopeSummary();});
     $('refresh').addEventListener('click', () => {clearSearch();action(loadSources);});

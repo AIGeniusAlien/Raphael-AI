@@ -773,3 +773,35 @@ test('citation resolution clears prior content and rejects mismatched or out-of-
   finish({status:200,data:resolved(hits[0])});await turn();
   assert.ok(texts(citation).includes(hits[1].text));assert.ok(!texts(citation).includes(hits[0].text));
 });
+
+test('legacy receipt gap requires exact explicit review and damaged receipt does not offer reapproval',async()=>{
+  for(const receiptStatus of ['explicit_review_required','integrity_review_required']){
+    const manual={...concernSource,id:61,status:'approved',discovery_provenance:null,safety_hold:null,
+      review_receipt:{status:receiptStatus,approval_sha256:null}};
+    let posted=false;
+    const c=controller(false,(path,options)=>{
+      if(path.endsWith('/approve')){
+        assert.deepEqual(JSON.parse(options.body),{version_sha256:manual.version_sha256,provenance_reviewed:true});
+        posted=true;
+        return {status:200,data:{...manual,review_receipt:{status:'exact_review_recorded',approval_sha256:'a'.repeat(64)}}};
+      }
+      assert.equal(path,'/api/dev/knowledge/sources/61');
+      return {status:200,data:posted?{...manual,review_receipt:{status:'exact_review_recorded',approval_sha256:'a'.repeat(64)}}:manual};
+    },[manual]);
+    await turn();
+    c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+    const detail=c.elements.get('source-detail');
+    const approve=descendant(detail,el=>el.textContent==='Approve this version for local retrieval');
+    if(receiptStatus==='integrity_review_required'){
+      assert.equal(approve,undefined);
+      assert.ok(texts(detail).some(t=>t.includes('Stored review receipt requires integrity review')));
+      assert.equal(posted,false);
+    }else{
+      assert.ok(texts(detail).some(t=>t.includes('Prior approval has no exact review receipt')));
+      const confirm=descendant(detail,el=>el.tag==='input'&&el.type==='checkbox');
+      confirm.checked=true;confirm.listeners.change();approve.listeners.click();await turn();
+      assert.equal(posted,true);
+      assert.ok(texts(detail).some(t=>t.includes('Exact local review receipt SHA-256')));
+    }
+  }
+});

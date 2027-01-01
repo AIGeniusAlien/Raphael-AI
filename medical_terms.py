@@ -79,12 +79,14 @@ def checked_mapping(row):
 
 
 def checked_source(c, tenant, source_id, version):
-    from dev_knowledge import _source, _checked_chunks, _provenance, _monitor_state
+    from dev_knowledge import _source, _checked_chunks, _provenance, _monitor_state, _check_approved_lineage
     source = _source(c, source_id, tenant)
     if source["status"] != "approved" or source["version_sha256"] != version:
         raise HTTPException(409, "Current approved source version required.")
     _checked_chunks(source)
-    _monitor_state(source, _provenance(source))
+    provenance = _provenance(source)
+    _monitor_state(source, provenance)
+    _check_approved_lineage(c, tenant, source, provenance)
     return " " + normalized(source["title"] + " " + source["body"]) + " ", len(source["title"]) + len(source["body"])
 
 

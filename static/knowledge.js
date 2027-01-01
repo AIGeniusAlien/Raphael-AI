@@ -292,6 +292,12 @@
     holder.appendChild(element('p', `Version SHA-256: ${source.version_sha256}`, 'meta'));
     holder.appendChild(element('p', `Permission declaration: ${source.license_declaration}`));
     holder.appendChild(element('p', source.verification_notice, 'warning'));
+    if(source.review_receipt?.status==='exact_review_recorded')
+      holder.appendChild(element('p','Exact local review receipt SHA-256: '+source.review_receipt.approval_sha256,'meta'));
+    else if(source.review_receipt?.status==='explicit_review_required')
+      holder.appendChild(element('p','Prior approval has no exact review receipt. Review this version and its permission again, or withdraw it. Retrieval remains blocked until review.','warning'));
+    else if(source.review_receipt?.status==='integrity_review_required')
+      holder.appendChild(element('p','Stored review receipt requires integrity review. Do not reuse or reapprove altered evidence. Withdrawal remains available.','warning'));
     if (source.discovery_provenance) {
       holder.appendChild(element('p', provenanceText(source.discovery_provenance), 'meta'));
       holder.appendChild(element('pre', JSON.stringify(source.discovery_provenance.record, null, 2)));
@@ -332,7 +338,7 @@
     }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
-    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked && !trialRequirement?.approval_blocked) {
+    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked && !trialRequirement?.approval_blocked && source.review_receipt?.status!=='integrity_review_required') {
       const label = element('label', undefined, 'checkbox');
       const checked = document.createElement('input'); checked.type = 'checkbox';
       label.appendChild(checked);
@@ -345,8 +351,7 @@
       checked.addEventListener('change', () => { approve.disabled = !checked.checked; });
       approve.addEventListener('click', () => action(async () => {
         if (sourceGeneration !== expected || generation !== session || !checked.checked) return;
-        const result=await api(`/knowledge/sources/${id}/approve`, source.discovery_provenance ?
-          {version_sha256:source.version_sha256, provenance_reviewed:true} : {});
+        const result=await api(`/knowledge/sources/${id}/approve`, {version_sha256:source.version_sha256, provenance_reviewed:true});
         if (generation !== session || sourceGeneration !== expected) return;
         clearSearch();
         await loadSources(); await showSource(id);

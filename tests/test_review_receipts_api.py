@@ -124,7 +124,7 @@ class ReviewReceiptAPITests(unittest.TestCase):
         self.mutate("DELETE FROM dev_evidence_review_receipts WHERE source_id=:i", i=source["id"])
         self.blocked()
         self.assertEqual(self.approve(source).status_code, 409)
-        self.assertEqual(self.client.post(f"{ROOT}/sources/{source['id']}/revoke").status_code,200)
+        self.assertEqual(self.client.post(f"{ROOT}/sources/{source['id']}/revoke",json={}).status_code,200)
         self.blocked()  # Missing historical anchor remains an integrity incident.
 
     def test_legacy_approval_needs_explicit_review_not_startup_backfill(self):

@@ -20,7 +20,7 @@ const result = {
   excluded:[],
 };
 const counts=(approved=0,pending=0,revoked=0,superseded=0)=>({approved,pending,revoked,superseded});
-const inventory={clinical_coverage:false,external_connectors:'not invoked',manual_source_versions_by_status:counts(2),
+const inventory={integrity_status:'consistent',approved_chunks:3,source_versions_by_status:counts(3,3),clinical_coverage:false,external_connectors:'not invoked',manual_source_versions_by_status:counts(2),
   providers:topics.map(p=>({...p,topics:p.topics.map(t=>({...t,source_versions_by_status:counts(p.id==='clinvar'?1:0,1),
     approved_efetch_version_sources:p.id==='clinvar'?1:0}))}))};
 function controller(enabled, reply, sources=[], inventoryReply=()=>({status:200,data:inventory}),termFixtures={}) {
@@ -586,6 +586,9 @@ test('inventory refresh failure never silently broadens selected scope',async()=
   c.elements.get('refresh').listeners.click();await turn();
   assert.equal(provider.value,'clinvar');
   assert.match(c.elements.get('scope-summary').textContent,/inventory unavailable/);
+  assert.equal(c.elements.get('scope-topic').value,'hbb');
+  assert.match(c.elements.get('coverage').textContent,/no counts reported/);
+  assert.doesNotMatch(c.elements.get('scope-topic').textContent,/1 approved/);
   c.elements.get('query').value='violet';
   c.elements.get('search-form').listeners.submit({preventDefault(){}});await turn();
   assert.match(c.elements.get('status').textContent,/no unscoped fallback/);
@@ -726,4 +729,13 @@ test('history rejects mismatched manifest and clears displayed detail on session
   assert.equal(c.elements.get('workspace').hidden,true);
   assert.equal(c.elements.get('packet-history').children.length,0);
   assert.equal(c.elements.get('packet-history-detail').children.length,0);
+});
+
+test('aggregate and scope counts are withheld if a successful response is inconsistent',async()=>{
+  const malformed={...inventory,source_versions_by_status:counts(9,3)};
+  const c=controller(false,()=>{throw Error('Unexpected request');},[],()=>({status:200,data:malformed}));
+  await turn();
+  assert.match(c.elements.get('coverage').textContent,/no counts reported/);
+  assert.match(c.elements.get('scope-summary').textContent,/inventory unavailable/);
+  assert.equal(c.calls.filter(call=>call.path==='/api/dev/knowledge/status').length,0);
 });

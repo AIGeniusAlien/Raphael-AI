@@ -273,6 +273,7 @@ def _check_all_chunks(c, source):
         raise HTTPException(409, "Stored excerpt chunk count requires review.")
     for chunk in stored:
         _checked_chunk(source, expected, chunk["ordinal"], chunk["body"], chunk["chunk_id"])
+    return [chunk["chunk_id"] for chunk in stored]
 
 
 def _provenance(row):
@@ -418,43 +419,133 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
     return results
 
 
-def discovery_inventory(c, tenant):
-    """Tenant-local inventory of stored source versions by exact intake scope.
+# Bound tenant-local verification before reading excerpt and snapshot bodies.
+MAX_INVENTORY_VERSIONS = 1000
+MAX_INVENTORY_CHUNKS = 20000
+MAX_INVENTORY_OBSERVATIONS = 5000
+MAX_INVENTORY_BYTES = 32 * 1024 * 1024
+INVENTORY_LIMIT = "Evidence inventory exceeds the bounded development limit; no partial totals reported."
+INVENTORY_INTEGRITY = "Stored evidence inventory requires integrity review; no partial totals reported."
 
-    A discovery topic records the query used at intake, not the content's
-    specialty, clinical relevance or completeness. Manual versions remain
-    separate; observations never relabel the original snapshot.
+
+def _inventory_budget(c, tenant):
+    sources, source_bytes = c.execute(text(
+        "SELECT count(*),coalesce(sum(length(CAST(s.body AS BLOB)) + length(CAST(s.title AS BLOB)) + "
+        "length(CAST(s.url AS BLOB)) + length(CAST(s.license_declaration AS BLOB)) + "
+        "coalesce(length(CAST(d.snapshot_json AS BLOB)),0)),0) "
+        "FROM dev_evidence_sources s LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+        "WHERE s.tenant=:t"), {"t": tenant}).one()
+    chunks, chunk_bytes = c.execute(text(
+        "SELECT count(*),coalesce(sum(length(CAST(ch.body AS BLOB))),0) "
+        "FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id "
+        "WHERE s.tenant=:t"), {"t": tenant}).one()
+    observations, observation_bytes = c.execute(text(
+        "SELECT count(*),coalesce(sum(length(CAST(o.snapshot_json AS BLOB))),0) "
+        "FROM dev_evidence_observations o JOIN dev_evidence_sources s ON s.id=o.source_id "
+        "WHERE s.tenant=:t"), {"t": tenant}).one()
+    if (sources > MAX_INVENTORY_VERSIONS or chunks > MAX_INVENTORY_CHUNKS
+            or observations > MAX_INVENTORY_OBSERVATIONS
+            or source_bytes + chunk_bytes + observation_bytes > MAX_INVENTORY_BYTES):
+        raise HTTPException(409, INVENTORY_LIMIT)
+
+
+def discovery_inventory(c, tenant):
+    """Verify the tenant's stored versions and index membership in one snapshot.
+
+    Call inside a transaction. Original query scope is not specialty relevance,
+    clinical competence, clinical currency, source truth or permission verification.
     """
+    from pubmed.inventory_integrity import INDEX_MEMBERSHIP_SQL, reconcile_index
+
+    _inventory_budget(c, tenant)
     providers = inventory_template()
     index = {(provider["id"], topic["id"]): topic
              for provider in providers for topic in provider["topics"]}
-    manual = empty_counts()
-    for row in c.execute(text(
-            "SELECT s.status,count(*) AS n FROM dev_evidence_sources s "
-            "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
-            "WHERE s.tenant=:t AND d.source_id IS NULL GROUP BY s.status"),
-            {"t": tenant}).mappings():
-        manual[row["status"]] = row["n"]
-    linked = c.execute(text(
-        "SELECT s.url,s.status,d.snapshot_json,d.snapshot_sha256 "
-        "FROM dev_evidence_sources s JOIN dev_evidence_discovery d ON d.source_id=s.id "
-        "WHERE s.tenant=:t ORDER BY s.id LIMIT :limit"),
-        {"t": tenant, "limit": MAX_LINKED_VERSIONS + 1}).mappings()
-    for number, row in enumerate(linked, 1):
-        if number > MAX_LINKED_VERSIONS:
-            raise HTTPException(409, "Discovery inventory exceeds the bounded development limit; no partial totals reported.")
-        snapshot = _provenance(row)
-        try:
-            topic = index[snapshot_scope(snapshot, row["url"])]
-            topic["source_versions_by_status"][row["status"]] += 1
-            if (row["status"] == "approved" and snapshot["provider"] == "clinvar"
-                    and snapshot["record"].get("vcv_accession_version_reported")):
-                topic["approved_efetch_version_sources"] += 1
-        except (ValueError, TypeError, KeyError):
-            raise HTTPException(409, "Stored discovery scope requires integrity review.") from None
+    manual, totals = empty_counts(), empty_counts()
+    identities = set()
+    expected_index = {}
+    linked = 0
+    rows = c.execute(text(
+        "SELECT s.*,u.username AS reviewed_by_username,u.tenant AS reviewer_tenant,"
+        "d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
+        " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
+        "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
+        " WHERE s.tenant=:t ORDER BY s.id"), {"t": tenant}).mappings()
+    try:
+        for source in rows:
+            identifiers = _check_all_chunks(c, source)
+            snapshot = _provenance(source)
+            _monitor_state(source, snapshot)
+            status = source["status"]
+            if snapshot is None:
+                if source["last_observation_outcome"] is not None:
+                    raise ValueError("Observation without original snapshot.")
+                manual[status] += 1
+            else:
+                linked += 1
+                if linked > MAX_LINKED_VERSIONS:
+                    raise HTTPException(409, INVENTORY_LIMIT)
+                topic = index[snapshot_scope(snapshot, source["url"])]
+                topic["source_versions_by_status"][status] += 1
+                if (status == "approved" and snapshot["provider"] == "clinvar"
+                        and snapshot["record"].get("vcv_accession_version_reported")):
+                    topic["approved_efetch_version_sources"] += 1
+            totals[status] += 1
+            if status != "approved":
+                continue
+            if (not source["reviewed_by"] or not source["reviewed_at"]
+                    or source["reviewer_tenant"] != tenant
+                    or source["url"] in identities
+                    or source["last_observation_outcome"] == "metadata_changed_quarantined"):
+                raise ValueError("Inconsistent approval lineage.")
+            identities.add(source["url"])
+            clinvar = _clinvar_version_requirement(c, source, snapshot)
+            trial = _trial_quarantine_requirement(c, source, snapshot)
+            if (_pubmed_concerns(c, tenant, source["url"])
+                    or (clinvar and clinvar["approval_blocked"])
+                    or (trial and trial["approval_blocked"])):
+                raise ValueError("Approved source has recorded hold.")
+            _check_exact_url_quarantine(c, source, snapshot)
+            expected_index.update((identifier, source["id"]) for identifier in identifiers)
+        indexed = c.execute(text(INDEX_MEMBERSHIP_SQL),
+            {"t": tenant, "limit": MAX_INVENTORY_CHUNKS + 1}).mappings()
+        reconcile_index(expected_index, indexed)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, INVENTORY_INTEGRITY) from None
     return {"providers": providers, "manual_source_versions_by_status": manual,
-            "clinical_coverage": False, "external_connectors": "not invoked",
-            "notice": "Inventory of source versions by original discovery query, not topic relevance, clinical competence, currency or completeness. Only approved versions are eligible for retrieval."}
+            "source_versions_by_status": totals, "approved_chunks": len(expected_index),
+            "integrity_status": "consistent", "clinical_coverage": False, "external_connectors": "not invoked",
+            "notice": "Inventory of locally checked source versions and approved index membership by original discovery query, not topic relevance, clinical competence, currency or completeness."}
+
+
+def inventory_status(inventory):
+    """Preserve the existing sparse status aggregate contract."""
+    return {"source_versions_by_status": {k: v for k, v in inventory["source_versions_by_status"].items() if v},
+            "approved_chunks": inventory["approved_chunks"], "integrity_status": inventory["integrity_status"]}
+
+
+def _check_exact_url_quarantine(c, current, provenance):
+    # Ordinary (nonpositive) metadata-change quarantine rules remain
+    # exact-URL scoped and preserve existing replacement behavior.
+    quarantined = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
+                                 "JOIN dev_evidence_sources s ON s.id=o.source_id "
+                                 "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined' "
+                                 "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
+                            {"t": current["tenant"], "u": current["url"]}).mappings().first()
+    if quarantined:
+        latest = _observation_json(quarantined)["snapshot"]
+        if latest["provider"] == "clinvar" and latest["record"].get("vcv_accession_version_reported"):
+            if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
+                raise HTTPException(409, "Quarantined ClinVar version metadata requires EFetch version provenance.")
+        if provenance is None:
+            raise HTTPException(409, "A recorded metadata change requires a new discovery-linked source version.")
+        try:
+            identity, digest, observed = validated_metadata(provenance)
+            last_identity, last_digest, last_observed = validated_metadata(latest)
+            if identity != last_identity or observed < last_observed or (observed == last_observed and digest != last_digest):
+                raise ValueError("Older or conflicting registry metadata.")
+        except (ValueError, TypeError):
+            raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
 
 
 def _withdraw_source(c, source_id):
@@ -827,11 +918,16 @@ def install_knowledge(app, ctx):
                 "enabled": discovery_enabled(), "clinical_coverage": False}
 
     @router.get("/discovery/inventory")
-    def reviewed_discovery_inventory(user=Depends(ctx.clinician)):
+    def reviewed_discovery_inventory(request: Request, user=Depends(ctx.clinician)):
         # No live discovery and no dependence on the external opt-in flag.
+        from dev_account import session_active
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             result = discovery_inventory(c, user["tenant"])
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             ctx.audit(c, user, "read_discovery_inventory", "evidence_source")
             return result
 
@@ -1245,27 +1341,7 @@ def install_knowledge(app, ctx):
             # independently of the exact URL's immutable version history.
             if _pubmed_concerns(c, user["tenant"], current["url"]):
                 raise HTTPException(409, "Recorded PubMed safety concern requires independent resolution; ordinary reapproval is blocked.")
-            # Ordinary (nonpositive) metadata-change quarantine rules remain
-            # exact-URL scoped and preserve existing replacement behavior.
-            quarantined = c.execute(text("SELECT o.* FROM dev_evidence_observations o "
-                                         "JOIN dev_evidence_sources s ON s.id=o.source_id "
-                                         "WHERE s.tenant=:t AND s.url=:u AND o.outcome='metadata_changed_quarantined' "
-                                         "ORDER BY o.observed_at DESC,o.id DESC LIMIT 1"),
-                                    {"t": user["tenant"], "u": current["url"]}).mappings().first()
-            if quarantined:
-                latest = _observation_json(quarantined)["snapshot"]
-                if latest["provider"] == "clinvar" and latest["record"].get("vcv_accession_version_reported"):
-                    if not provenance or not provenance["record"].get("vcv_accession_version_reported"):
-                        raise HTTPException(409, "Quarantined ClinVar version metadata requires EFetch version provenance.")
-                if provenance is None:
-                    raise HTTPException(409, "A recorded metadata change requires a new discovery-linked source version.")
-                try:
-                    identity, digest, observed = validated_metadata(provenance)
-                    last_identity, last_digest, last_observed = validated_metadata(latest)
-                    if identity != last_identity or observed < last_observed or (observed == last_observed and digest != last_digest):
-                        raise ValueError("Older or conflicting registry metadata.")
-                except (ValueError, TypeError):
-                    raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
+            _check_exact_url_quarantine(c, current, provenance)
             _check_all_chunks(c, current)
             c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT ch.chunk_id FROM dev_evidence_chunks ch "
                            "JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.url=:u)"),
@@ -1479,14 +1555,17 @@ def install_knowledge(app, ctx):
                         review_status="clinician_reviewed_not_independently_verified")
 
     @router.get("/status")
-    def status(user=Depends(ctx.clinician)):
-        with engine.connect() as c:
-            counts = dict(c.execute(text("SELECT status,count(*) FROM dev_evidence_sources WHERE tenant=:t GROUP BY status"),
-                                    {"t": user["tenant"]}).all())
-            chunks = c.execute(text("SELECT count(*) FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id "
-                                    "WHERE s.tenant=:t AND s.status='approved'"), {"t": user["tenant"]}).scalar()
-        return {"retrieval_method": "sqlite_fts5_lexical", "source_versions_by_status": counts,
-                "approved_chunks": chunks, "coverage": "Only manually supplied, approved excerpts; no comprehensive coverage claim.",
+    def status(request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+            result = inventory_status(discovery_inventory(c, user["tenant"]))
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
+        return {"retrieval_method": "sqlite_fts5_lexical", **result,
+                "coverage": "Only locally checked, clinician-approved supplied excerpts; no comprehensive coverage claim.",
                 "source_verification": "clinician_attestation_only", "external_connectors": "not invoked"}
 
     app.include_router(router)

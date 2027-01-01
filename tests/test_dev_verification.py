@@ -9,9 +9,9 @@ from dev_start import runtime_environment
 
 class VerificationTests(unittest.TestCase):
     def test_default_children_cannot_inherit_database_or_provider_bindings(self):
-        source={'PATH':'preserved','DATABASE_URL':'never-touch.db','LLM_API_KEY':'secret','QDRANT_API_KEY':'secret','RAPHAEL_VERIFY_CLAIMS':'1','RAPHAEL_EMBEDDING_BACKEND':'openai'}
+        source={'PATH':'preserved','DATABASE_URL':'never-touch.db','LLM_API_KEY':'secret','QDRANT_API_KEY':'secret','RAPHAEL_VERIFY_CLAIMS':'1','RAPHAEL_EMBEDDING_BACKEND':'openai','RAPHAEL_CURATED_MANIFEST_PATH':'never-touch.json','RAPHAEL_CURATED_MANIFEST_SHA256':'0'*64}
         safe=isolated_environment(source)
-        self.assertNotIn('DATABASE_URL',safe);self.assertNotIn('LLM_API_KEY',safe);self.assertNotIn('QDRANT_API_KEY',safe);self.assertNotIn('RAPHAEL_EMBEDDING_BACKEND',safe)
+        self.assertNotIn('DATABASE_URL',safe);self.assertNotIn('LLM_API_KEY',safe);self.assertNotIn('QDRANT_API_KEY',safe);self.assertNotIn('RAPHAEL_EMBEDDING_BACKEND',safe);self.assertNotIn('RAPHAEL_CURATED_MANIFEST_PATH',safe);self.assertNotIn('RAPHAEL_CURATED_MANIFEST_SHA256',safe)
         self.assertEqual(safe['RAPHAEL_VERIFY_CLAIMS'],'0');self.assertEqual(safe['PATH'],'preserved')
         with patch.dict(os.environ,source):
             env=runtime_environment('sqlite:///synthetic.db')

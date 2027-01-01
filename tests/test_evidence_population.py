@@ -5,15 +5,18 @@ from unittest.mock import patch
 import numpy as np
 from qdrant_client import QdrantClient
 import curated_evidence as ce
+from tests.curated_manifest_fixture import reset_manifest, review_manifest
 
 
 class EvidencePopulationTests(unittest.TestCase):
+    def setUp(self):reset_manifest(self)
     def setup_corpus(self,path):
         def source(url):
             return ce.parse_source(url,'<h1>Synthetic test source</h1><time datetime="2024-01-01"></time><div class="cdc-dfe-body"><p>'+('Antibiotic synthetic fixture population test,not medical guidance. '*6)+'</p></div>',ce.digest('test-policy'))
         factory=lambda:QdrantClient(path=path)
         with patch.object(ce,'client',side_effect=factory),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
             ce.ingest([source(url) for url in ce.URLS[:3]])
+            review_manifest(self)
         return factory
 
     def test_reviewed_catalog_has_bounded_verified_specialty_scopes(self):

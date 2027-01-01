@@ -9,18 +9,21 @@ from qdrant_client import QdrantClient
 from qdrant_client.http import models as qm
 import curated_evidence as ce
 from rag import hosted_embeddings as he
+from tests.curated_manifest_fixture import reset_manifest, review_manifest
 
 
 class CuratedEvidenceTests(unittest.TestCase):
+    def setUp(self):reset_manifest(self)
     def test_coverage_counts_only_active_indexed_sources_without_claiming_domain_validation(self):
         with tempfile.TemporaryDirectory() as path:
             with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
-                source=self.source();indexed=ce.ingest([source]);result=ce.coverage_status()
+                source=self.source();indexed=ce.ingest([source]);review_manifest(self);result=ce.coverage_status()
                 self.assertTrue(result['read_only']);self.assertFalse(result['clinical_validation'])
                 self.assertEqual(result['active_documents'],1);self.assertEqual(result['active_vectors'],indexed['active_vectors'])
                 self.assertEqual(result['sources'][0]['indexed_documents'],1)
                 self.assertTrue(all(row['indexed_documents']==0 for row in result['sources'][1:]))
                 ce.withdraw_source(source['url'],'Synthetic reviewed withdrawal')
+                review_manifest(self)
                 result=ce.coverage_status();self.assertEqual(result['active_documents'],0)
                 c=QdrantClient(path=path)
                 try:self.assertEqual(c.count(ce.collection()).count,indexed['vectors_after'])
@@ -30,10 +33,16 @@ class CuratedEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             c=QdrantClient(path=path)
             try:
+                c.create_collection(ce.collection(),vectors_config=qm.VectorParams(size=384,distance=qm.Distance.COSINE))
+            finally:c.close()
+            with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)):review_manifest(self)
+            c=QdrantClient(path=path)
+            try:
+                c.delete_collection(ce.collection())
                 c.create_collection(ce.collection(),vectors_config=qm.VectorParams(size=8,distance=qm.Distance.COSINE))
                 c.upsert(ce.collection(),[qm.PointStruct(id=1,vector=[1.0]*8,payload={})])
             finally:c.close()
-            with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),self.assertRaises(ValueError):ce.coverage_status()
+            with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),self.assertRaisesRegex(ValueError,'schema is incompatible'):ce.coverage_status()
             c=QdrantClient(path=path)
             try:self.assertEqual(c.count(ce.collection()).count,1)
             finally:c.close()
@@ -73,20 +82,24 @@ class CuratedEvidenceTests(unittest.TestCase):
     def test_ingestion_repeat_search_missing_evidence_and_archive_preserve_versions(self):
         with tempfile.TemporaryDirectory(prefix='raphael-local-corpus-') as path:
             with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
-                source=self.source();first=ce.ingest([source]);repeat=ce.ingest([source])
+                source=self.source();first=ce.ingest([source]);repeat=ce.ingest([source]);review_manifest(self)
                 self.assertEqual(first['active_documents'],1);self.assertEqual(repeat['vectors_written'],0);self.assertEqual(repeat['vectors_after'],first['vectors_after'])
                 self.assertTrue(ce.search('antibiotic fixture'));self.assertEqual(ce.search('unfindable xylophone gyro'),[])
                 hit=ce.search('antibiotic fixture')[0];self.assertEqual(ce.citation(hit['chunk_id'])['content_sha256'],source['content_sha256'])
                 changed=self.source('Antibiotic revised synthetic fixture content,not real clinical guidance. '*8);after=ce.ingest([changed])
                 self.assertGreater(after['vectors_after'],first['vectors_after']);self.assertEqual(after['active_documents'],1)
+                with self.assertRaises(ValueError):ce.citation(hit['chunk_id'])
+                review_manifest(self)
                 self.assertIsNone(ce.citation(hit['chunk_id']))
 
     def test_withdrawal_preserves_vectors_excludes_search_and_requires_readmission_review(self):
         with tempfile.TemporaryDirectory() as path:
             with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
-                source=self.source();first=ce.ingest([source]);hit=ce.search('antibiotic fixture')[0]
+                source=self.source();first=ce.ingest([source]);review_manifest(self);hit=ce.search('antibiotic fixture')[0]
                 result=ce.withdraw_source(source['url'],'Synthetic explicit safety review withdrawal')
                 self.assertEqual(result['vectors_preserved'],first['vectors_after'])
+                with self.assertRaises(ValueError):ce.search('antibiotic fixture')
+                review_manifest(self)
                 self.assertEqual(ce.search('antibiotic fixture'),[]);self.assertIsNone(ce.citation(hit['chunk_id']))
                 self.assertEqual(ce.withdraw_source(source['url'],'Synthetic repeat withdrawal')['writes'],0)
                 self.assertEqual(ce.refresh_status([source])['sources'][0]['status'],'withdrawn_requires_review')
@@ -96,7 +109,7 @@ class CuratedEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             factory=lambda:QdrantClient(path=path)
             with patch.object(ce,'client',side_effect=factory),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
-                old=self.source();ce.ingest([old]);old_hit=ce.search('antibiotic fixture')[0]
+                old=self.source();ce.ingest([old]);review_manifest(self);old_hit=ce.search('antibiotic fixture')[0]
                 revised=self.source('Antibiotic revised synthetic fixture text. '*1800)
                 def failing_client():
                     client=factory();original=client.upsert;calls=[]
@@ -110,13 +123,14 @@ class CuratedEvidenceTests(unittest.TestCase):
                 self.assertIsNotNone(ce.citation(old_hit['chunk_id']))
                 self.assertTrue(all(hit['content_sha256']==old['content_sha256'] for hit in ce.search('antibiotic fixture')))
                 recovered=ce.ingest([revised]);self.assertGreater(recovered['vectors_deduplicated'],0)
+                review_manifest(self)
                 self.assertIsNone(ce.citation(old_hit['chunk_id']))
                 self.assertTrue(all(hit['content_sha256']==revised['content_sha256'] for hit in ce.search('antibiotic fixture')))
 
     def test_refresh_is_read_only_and_older_source_date_cannot_replace_current(self):
         with tempfile.TemporaryDirectory() as path:
             with patch.object(ce,'client',side_effect=lambda:QdrantClient(path=path)),patch.object(ce,'encode',side_effect=lambda texts:np.ones((len(texts),384),dtype=np.float32)):
-                source=self.source();ce.ingest([source]);self.assertEqual(ce.refresh_status([source])['sources'][0]['status'],'unchanged')
+                source=self.source();ce.ingest([source]);review_manifest(self);self.assertEqual(ce.refresh_status([source])['sources'][0]['status'],'unchanged')
                 changed=self.source('Antibiotic changed synthetic fixture. '*10)
                 self.assertEqual(ce.refresh_status([changed])['sources'][0]['status'],'update_available')
                 older=dict(changed,source_date='2023-01-01')

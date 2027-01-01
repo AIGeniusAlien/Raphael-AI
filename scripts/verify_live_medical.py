@@ -34,8 +34,11 @@ def completed_supported_workflows(result):
 
 
 def run(output):
-    stage='setup';result={'status':'failed','uses_mock_services':False}
+    stage='manifest_preflight';result={'status':'failed','uses_mock_services':False}
     try:
+        from curated_manifest import configured_receipt
+        configured_receipt()
+        stage='setup'
         with tempfile.TemporaryDirectory(prefix='raphael-live-medical-') as directory:
             url='sqlite:///'+directory+'/synthetic.db';password=secrets.token_urlsafe(30)
             previous=os.environ.get('RAPHAEL_DEV_SYNTHETIC_ONLY');os.environ['RAPHAEL_DEV_SYNTHETIC_ONLY']='1'

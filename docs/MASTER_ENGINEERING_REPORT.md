@@ -76,3 +76,12 @@ See [curated inventory and dispatch eligibility](JAN01_CURATED_EVIDENCE_ELIGIBIL
 PR #33 exact CI passed 703 Python, 113 Node, 13 Chromium, six mobile-source,
 32 actual native simulator cases, dependency audit and engineering watch.
 Fresh candidate CI required; no clinical validation or canonical promotion.
+
+## 2027-01-01 separately pinned curated source manifest candidate
+
+See [review receipt and explicit activation protocol](JAN01_CURATED_SOURCE_MANIFEST.md).
+PR #34 exact CI passed 722 Python, 113 Node, 13 Chromium, six mobile-source,
+32 actual simulator cases, scoped dependency audit and engineering watch.
+This candidate requires fresh CI and operator provisioning of a separate
+reviewed receipt/pin before curated Qdrant use. No canonical requirement
+promotion, external source authentication, clinical or release validation.

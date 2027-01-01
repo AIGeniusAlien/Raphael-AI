@@ -131,7 +131,7 @@ MAX_COVERAGE_TEMPLATES = 500
 
 
 def checked_source(c, tenant, identifier, expected_hash, cache=None):
-    from dev_knowledge import (_source, _check_all_chunks, _provenance, _monitor_state,
+    from dev_knowledge import (_source, _check_all_chunks, _provenance, _checked_monitor_state,
                                _pubmed_concerns, _clinvar_version_requirement, _trial_quarantine_requirement,
                                _check_review_receipt, _check_quarantine_receipts)
     from pubmed.topic_scope import snapshot_scope
@@ -143,7 +143,7 @@ def checked_source(c, tenant, identifier, expected_hash, cache=None):
         raise HTTPException(409, INTEGRITY_ERROR)
     _check_all_chunks(c, source)
     provenance = _provenance(source)
-    _monitor_state(source, provenance)
+    _checked_monitor_state(c,source,provenance)
     try:
         if provenance is not None:
             snapshot_scope(provenance, source["url"])

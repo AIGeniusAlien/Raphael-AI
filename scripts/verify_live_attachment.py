@@ -16,8 +16,11 @@ from curated_evidence import fetch_sources
 ROOT=Path(__file__).resolve().parents[1]
 
 def run(output):
-    result={'status':'failed','uses_mock_services':False,'production_data_used':False,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()};stage='setup'
+    result={'status':'failed','uses_mock_services':False,'production_data_used':False,'source_commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()};stage='manifest_preflight'
     try:
+     from curated_manifest import configured_receipt
+     configured_receipt()
+     stage='setup'
      with tempfile.TemporaryDirectory(prefix='raphael-live-attachment-') as directory,tempfile.TemporaryFile(mode='w+') as log:
       url='sqlite:///'+directory+'/synthetic.db';password=secrets.token_urlsafe(30);engine=create_engine(url)
       try:

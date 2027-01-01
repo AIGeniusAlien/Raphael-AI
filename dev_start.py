@@ -63,6 +63,10 @@ def main():
     try:env=runtime_environment(url,args.live_services,args.document_key_file,args.mfa_key_file,args.database_key_file)
     except (ValueError,OSError):p.error('Protected key configuration refused. Use distinct owner-only keys and exactly one source per service;no key values were disclosed.')
     if args.live_services and not all(env.get(k) for k in ('LLM_API_KEY','LLM_BASE_URL','LLM_MODEL','QDRANT_URL','QDRANT_API_KEY')):p.error('Live mode requires all five secure provider bindings;none are supplied by this launcher.')
+    if args.live_services:
+        from curated_manifest import configured_receipt
+        try:configured_receipt()
+        except ValueError:p.error('Live curated mode requires a separately reviewed local manifest and exact receipt digest. No provider request was made.')
     subprocess.run([sys.executable,'-m','dev_runtime','migrate','--database-url',url],cwd=ROOT,env=env,check=True)
     if args.provision:
         for username,role in (('clinician','clinician'),('patient','patient')):subprocess.run([sys.executable,'-m','auth.dev_bootstrap','--database-url',url,'--tenant','synthetic','--username',username,'--role',role],cwd=ROOT,env=env,check=True)

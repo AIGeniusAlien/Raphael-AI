@@ -96,7 +96,7 @@ jobs:
         run: python scripts/audit_dependency_versions.py --require-local torch==2.15.0+cpu --output dependency-local-build-audit.json
       - name: High severity and confidence source scan
         if: ${{ !cancelled() && steps.install-audit-tools.outcome == 'success' }}
-        run: bandit -r main.py dev_*.py auth/ rag/ pubmed/ clinical_documentation.py curated_evidence.py qdrant_config.py longitudinal.py observation_extraction.py conversation_attachments.py account_lifecycle.py generation_metrics.py protected_database.py medical_terms.py release_policy.py feedback/ scripts/ mobile/scripts/ .github/scripts/ -lll -iii -f json -o source-scan.json
+        run: bandit -r main.py dev_*.py auth/ rag/ pubmed/ clinical_documentation.py curated_evidence.py curated_manifest.py qdrant_config.py longitudinal.py observation_extraction.py conversation_attachments.py account_lifecycle.py generation_metrics.py protected_database.py medical_terms.py release_policy.py feedback/ scripts/ mobile/scripts/ .github/scripts/ -lll -iii -f json -o source-scan.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:

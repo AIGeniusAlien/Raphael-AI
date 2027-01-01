@@ -82,8 +82,12 @@ def main(argv=None):
         needed=('LLM_API_KEY','LLM_BASE_URL','LLM_MODEL','QDRANT_URL','QDRANT_API_KEY')
         if not all(os.getenv(k) for k in needed):checks.append(dict(name='live-services',status='failed',reason='One or more secure development provider bindings are absent;no request made.'))
         else:
-            live_env=dict(os.environ,RAPHAEL_EMBEDDING_BACKEND='openai',RAPHAEL_STREAM_EVIDENCE_BACKEND='qdrant',RAPHAEL_VERIFY_CLAIMS='1',EMBED_DIM='384')
-            checks.append(execute('live-services',[sys.executable,'-m','scripts.verify_live_medical','--live','--output',str(directory/'live-result.json')],live_env,directory,300))
+            from curated_manifest import configured_receipt
+            try:configured_receipt()
+            except ValueError:checks.append(dict(name='live-services',status='failed',reason='Reviewed curated manifest path or pinned receipt is absent or invalid;no request made.'))
+            else:
+                live_env=dict(os.environ,RAPHAEL_EMBEDDING_BACKEND='openai',RAPHAEL_STREAM_EVIDENCE_BACKEND='qdrant',RAPHAEL_VERIFY_CLAIMS='1',EMBED_DIM='384')
+                checks.append(execute('live-services',[sys.executable,'-m','scripts.verify_live_medical','--live','--output',str(directory/'live-result.json')],live_env,directory,300))
     else:checks.append(dict(name='live-services',status='skipped',reason='Requires explicit --live;no provider credentials transmitted. Historical live evidence is not rerun evidence.'))
     checks.append(dict(name='dependency-advisory-audit',status='skipped',reason='Separate CI pip-audit gate queries advisory databases;no fresh audit implied by local tests.'))
     report=dict(schema_version=1,generated_at=datetime.now(timezone.utc).isoformat(),platform=platform.system(),python=platform.python_version(),status='failed' if any(c['status']=='failed' for c in checks) else 'passed',checks=checks,clinical_validation=False,production_data_used=False)

@@ -205,3 +205,12 @@ Recovered chart-scoped access,patient AI,account controls,population filtering,c
 > 2027-01-01 reviewed dispatch/history candidate (KNOW-017/021/023, CI-008, DEF-143, JOURNEY-076): [current local review eligibility at provider and historical-context boundaries](JAN01_REVIEWED_DISPATCH_LINEAGE.md). PR #30 exact CI passed 684 Python, 113 Node, 13 Chromium, six mobile-source, 29 actual simulator plus clipboard/cleanup, scoped dependency audit and engineering-watch. Fresh candidate CI required; no clinical validation or canonical requirement state promotion.
 
 > 2027-01-01 native sign-in and private WebKit handoff candidate (COMPLETE-001, PLATFORM-006): [bounded cookie callbacks, failed-login compensation and explicit recovery](JAN01_NATIVE_SESSION_HANDOFF_RECOVERY.md). PR #31 exact regression (689 Python, 113 Node, 13 Chromium, six mobile-source), dependency audit and watch passed; actual simulator 26/28 development passed, two failed, cleanup failed, consumer candidate not run. Fresh exact native CI required. Preserve prior verified states; no clinical or native release claim.
+
+## 2027-01-01 separately pinned curated source manifest candidate
+
+See [review receipt and explicit activation protocol](JAN01_CURATED_SOURCE_MANIFEST.md).
+PR #34 exact CI passed 722 Python, 113 Node, 13 Chromium, six mobile-source,
+32 actual simulator cases, scoped dependency audit and engineering watch.
+This candidate requires fresh CI and operator provisioning of a separate
+reviewed receipt/pin before curated Qdrant use. No canonical requirement
+promotion, external source authentication, clinical or release validation.

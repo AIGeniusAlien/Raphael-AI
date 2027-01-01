@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from collections import Counter
 
 import httpx
+import curated_manifest as manifest
 import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qm
@@ -229,13 +230,45 @@ def eligible_payloads(points):
     return active
 
 
+def _manifest_snapshot(active):
+    return manifest.snapshot(active,collection=collection(),corpus=CORPUS,
+                             embedding_model=MODEL,dimensions=DIMENSIONS)
+
+
+def _approved_payloads(c,receipt):
+    active=eligible_payloads(_read_collection(c))
+    manifest.require_snapshot(_manifest_snapshot(active),receipt)
+    return active
+
+
+def manifest_candidate():
+    """Read-only proposal from an exact current inventory and configured predecessor."""
+    previous=manifest.configured_receipt(required=False)
+    c=client()
+    try:return manifest.proposal(_manifest_snapshot(eligible_payloads(_read_collection(c))),previous)
+    finally:c.close()
+
+
+def approve_manifest(candidate, expected_sha256, *, reviewer, attested, output):
+    """Explicit separate approval of an unchanged proposal; never modifies Qdrant."""
+    manifest.validate_approval_request(candidate,expected_sha256,reviewer=reviewer,attested=attested)
+    previous=manifest.configured_receipt(required=False)
+    c=client()
+    try:actual=_manifest_snapshot(eligible_payloads(_read_collection(c)))
+    finally:c.close()
+    receipt=manifest.approve(candidate,expected_sha256,actual,previous,reviewer=reviewer,attested=attested)
+    manifest.write_new(output,receipt)
+    return manifest.digest(receipt)
+
+
 def verify_current_evidence(items, *, patient=False):
     """Revalidate exact selected/historical public evidence without embeddings or writes."""
     if not isinstance(items,list) or len(items)>252:raise ValueError('Curated context exceeds review bounds.')
     if not items:return
+    receipt=manifest.configured_receipt()
     c=client()
     try:
-        active=eligible_payloads(_read_collection(c))
+        active=_approved_payloads(c,receipt)
         for item in items:
             if not isinstance(item,dict) or item.get('retrieval_method')!=RETRIEVAL_METHOD or 'source_id' in item or str(item.get('doc_id','')).startswith('local-source:'):
                 raise ValueError('Curated evidence identity requires review.')
@@ -381,16 +414,16 @@ def current_filter(population='unknown'):
 
 def coverage_status():
     """Read-only indexed coverage,not a claim of clinical-domain competence."""
+    receipt=manifest.configured_receipt()
     c=client()
     try:
         if c.count(collection(),exact=True).count>1000:raise ValueError('Coverage inventory exceeds this bounded development view.')
-        points=_read_collection(c)
-        active=list(eligible_payloads(points).values())
+        active=list(_approved_payloads(c,receipt).values())
         sources=[]
         for url,(population,specialty,note) in CATALOG.items():
             rows=[p for p in active if p.get('url')==url]
             sources.append({'url':url,'population':population,'domain':specialty,'scope_note':note,'indexed_documents':len({p['doc_id'] for p in rows}),'indexed_vectors':len(rows),'source_dates':sorted({p.get('source_date','unknown') for p in rows}),'titles':sorted({p.get('title','Untitled') for p in rows})})
-        return {'read_only':True,'index_checked':True,'collection':collection(),'embedding_model':MODEL,'dimensions':DIMENSIONS,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
+        return {'read_only':True,'index_checked':True,'reviewed_manifest_sha256':manifest.digest(receipt),'collection':collection(),'embedding_model':MODEL,'dimensions':DIMENSIONS,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
     finally:c.close()
 
 
@@ -423,9 +456,10 @@ def hybrid_rerank(query,hits,top_k):
 def search(query,top_k=6,population='unknown'):
     if not isinstance(query,str) or not 1<=len(query)<=1000 or not 1<=top_k<=12:raise ValueError('Bounded evidence query required.')
     if population not in POPULATIONS:raise ValueError('Invalid patient population.')
+    receipt=manifest.configured_receipt()
     c=client()
     try:
-        eligible=eligible_payloads(_read_collection(c))
+        eligible=_approved_payloads(c,receipt)
         if not eligible:return []
         vector=encode([query])
         if vector.shape!=(1,DIMENSIONS) or not np.isfinite(vector).all() or np.linalg.norm(vector)==0:raise ValueError('Actual dimension probe failed.')
@@ -452,15 +486,51 @@ def search(query,top_k=6,population='unknown'):
 
 def citation(chunk_id):
     if not re.fullmatch('[0-9a-f]{64}',chunk_id):return None
+    receipt=manifest.configured_receipt()
     c=client()
     try:
-        return eligible_payloads(_read_collection(c)).get(chunk_id)
+        return _approved_payloads(c,receipt).get(chunk_id)
     finally:c.close()
 
 
 def main():
-    parser=argparse.ArgumentParser();mode=parser.add_mutually_exclusive_group(required=True);mode.add_argument('--ingest',action='store_true');mode.add_argument('--migrate-populations',action='store_true');mode.add_argument('--check-refresh',action='store_true');mode.add_argument('--withdraw',metavar='REVIEWED_URL');parser.add_argument('--reason');args=parser.parse_args()
+    parser=argparse.ArgumentParser()
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--ingest',action='store_true')
+    mode.add_argument('--migrate-populations',action='store_true')
+    mode.add_argument('--check-refresh',action='store_true')
+    mode.add_argument('--withdraw',metavar='REVIEWED_URL')
+    mode.add_argument('--prepare-manifest',metavar='NEW_PROPOSAL_FILE')
+    mode.add_argument('--approve-manifest',metavar='REVIEWED_PROPOSAL_FILE')
+    mode.add_argument('--check-manifest',action='store_true')
+    parser.add_argument('--reason')
+    parser.add_argument('--proposal-sha256')
+    parser.add_argument('--reviewer')
+    parser.add_argument('--attest-manifest-review',action='store_true')
+    parser.add_argument('--receipt-out')
+    args=parser.parse_args()
     try:
+        if args.prepare_manifest:
+            candidate=manifest_candidate()
+            manifest.write_new(args.prepare_manifest,candidate)
+            print(json.dumps({'status':'pending_review','proposal_sha256':manifest.digest(candidate),
+                              'changes':candidate['changes'],'clinical_validation':False},indent=2))
+            return 0
+        if args.approve_manifest:
+            if not args.receipt_out or not args.proposal_sha256 or not args.reviewer or not args.attest_manifest_review:
+                raise ValueError('Explicit proposal digest, reviewer, attestation and new receipt file required.')
+            candidate=manifest.read_file(args.approve_manifest)
+            pin=approve_manifest(candidate,args.proposal_sha256,reviewer=args.reviewer,
+                                 attested=args.attest_manifest_review,output=args.receipt_out)
+            print(json.dumps({'status':'review_receipt_created_not_activated','receipt_sha256':pin,
+                              'clinical_validation':False},indent=2))
+            return 0
+        if args.check_manifest:
+            report=coverage_status()
+            print(json.dumps({'status':'matched','receipt_sha256':report['reviewed_manifest_sha256'],
+                              'active_documents':report['active_documents'],'active_vectors':report['active_vectors'],
+                              'clinical_validation':False},indent=2))
+            return 0
         if args.migrate_populations:
             print(json.dumps(migrate_population_metadata(),indent=2));return 0
         if args.withdraw:

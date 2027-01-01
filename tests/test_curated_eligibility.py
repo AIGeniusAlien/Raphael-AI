@@ -11,6 +11,8 @@ from qdrant_client.http import models as qm
 from sqlalchemy import text
 
 import curated_evidence as ce
+import curated_manifest as manifest
+from tests.curated_manifest_fixture import reset_manifest, review_manifest
 from dev_patient_ai import public_evidence
 import test_retrieval_eligibility_api as role_fixture
 import test_assessment_dispatch as assessment_fixture
@@ -19,6 +21,7 @@ from test_recovery import main
 
 class LocalCurated:
     def setup_curated(self, *, count=1, length=6):
+        reset_manifest(self)
         directory=tempfile.TemporaryDirectory(prefix='raphael-curated-boundary-')
         self.addCleanup(directory.cleanup)
         self.factory=lambda:QdrantClient(path=directory.name)
@@ -28,6 +31,7 @@ class LocalCurated:
         client.start();self.addCleanup(client.stop)
         self.sources=[self.curated_source(url,length=length) for url in ce.URLS[:count]]
         ce.ingest(self.sources)
+        review_manifest(self)
         self.hits=ce.search('violet calibrator')
         self.assertTrue(self.hits)
 
@@ -59,6 +63,58 @@ class CuratedIntegrityTests(LocalCurated,unittest.TestCase):
         with self.assertRaises(ValueError):ce.citation(self.hits[0]['chunk_id'])
         with self.assertRaises(ValueError):ce.coverage_status()
         with self.assertRaises(ValueError):ce.verify_current_evidence(self.hits)
+
+    def test_entire_reviewed_document_missing_blocks_with_healthy_remaining_inventory(self):
+        second=self.curated_source(ce.URLS[1])
+        ce.ingest([second]);review_manifest(self)
+        points=self.points()
+        removed=[p.id for p in points if p.payload['url']==self.sources[0]['url']]
+        c=self.factory()
+        try:c.delete(ce.collection(),points_selector=qm.PointIdsList(points=removed),wait=True)
+        finally:c.close()
+        self.assertTrue(ce.eligible_payloads(self.points()))
+        self.assert_blocked()
+        candidate=ce.manifest_candidate()
+        self.assertEqual(candidate['changes']['removed'],[self.sources[0]['url']])
+        self.assertEqual(candidate['changes']['unchanged'],[second['url']])
+        self.assert_blocked()  # preparing never activates the proposal
+
+    def test_structurally_valid_unreviewed_addition_blocks_until_explicit_review(self):
+        second=self.curated_source(ce.URLS[1])
+        ce.ingest([second])
+        self.assert_blocked()
+        candidate,pin,receipt=review_manifest(self)
+        self.assertEqual(candidate['changes']['added'],[second['url']])
+        self.assertEqual(ce.coverage_status()['reviewed_manifest_sha256'],pin)
+        self.assertTrue(ce.search('violet calibrator'))
+        self.assertTrue(receipt.is_file())
+
+    def test_consistently_changed_metadata_with_same_content_hash_is_detected(self):
+        for point in self.points():
+            self.update(point.id,title='Different synthetic title')
+        self.assertTrue(ce.eligible_payloads(self.points()))
+        self.assert_blocked()
+
+    def test_stale_proposal_cannot_create_receipt_or_change_configured_pin(self):
+        candidate=ce.manifest_candidate()
+        prior=os.environ[manifest.PIN_ENV]
+        ce.ingest([self.curated_source(ce.URLS[1])])
+        output=self.manifest_dir/'must-not-exist.json'
+        with self.assertRaises(ValueError):
+            ce.approve_manifest(candidate,manifest.digest(candidate),reviewer='Synthetic test operator',
+                                attested=True,output=output)
+        self.assertFalse(output.exists())
+        self.assertEqual(os.environ[manifest.PIN_ENV],prior)
+
+    def test_missing_or_wrong_pin_never_connects_to_qdrant_or_embeddings(self):
+        for changes in ({manifest.PATH_ENV:'',manifest.PIN_ENV:''},{manifest.PIN_ENV:'0'*64}):
+            with self.subTest(changes=changes),patch.dict(os.environ,changes),patch.object(ce,'client') as client:
+                self.encoder_mock.reset_mock()
+                with self.assertRaises(ValueError):ce.search('violet calibrator')
+                with self.assertRaises(ValueError):ce.coverage_status()
+                with self.assertRaises(ValueError):ce.verify_current_evidence(self.hits)
+                with self.assertRaises(ValueError):ce.citation(self.hits[0]['chunk_id'])
+                client.assert_not_called();self.encoder_mock.assert_not_called()
 
     def test_corrupted_excerpt_fails_whole_version_before_embedding(self):
         point=self.points()[0]
@@ -110,6 +166,8 @@ class CuratedIntegrityTests(LocalCurated,unittest.TestCase):
         self.withdraw()
         with self.assertRaises(ValueError):ce.verify_current_evidence(self.hits)
         with self.assertRaises(ValueError):ce.verify_current_evidence(public,patient=True)
+        self.assert_blocked()
+        review_manifest(self)
         self.assertIsNone(ce.citation(self.hits[0]['chunk_id']))
         self.assertEqual(ce.search('violet calibrator'),[])
 
@@ -148,6 +206,27 @@ class CuratedRoleTests(LocalCurated,unittest.TestCase):
         flags=patch.dict(os.environ,{'RAPHAEL_STREAM_EVIDENCE_BACKEND':'qdrant'})
         flags.start();self.addCleanup(flags.stop)
         self.chunk_id=self.hits[0]['chunk_id']
+
+    def test_entire_document_deletion_after_retrieval_blocks_both_role_providers(self):
+        # Recreate two separate reviewed sources for each role, so actual
+        # retrieval can succeed before the last reviewed document disappears.
+        original=ce.search
+        for i,(role,path) in enumerate(self.paths()):
+            if i:
+                new=self.curated_source(ce.URLS[0],marker='Violet calibrator renewed')
+                ce.ingest([new]);review_manifest(self)
+                self.chunk_id=ce.search('violet calibrator')[0]['chunk_id']
+            self.login(role)
+            def retrieve(*args,**kwargs):
+                result=original(*args,**kwargs)
+                self.assertTrue(result)
+                c=self.factory()
+                try:c.delete(ce.collection(),points_selector=qm.PointIdsList(points=[p.id for p in ce.inventory(c)]),wait=True)
+                finally:c.close()
+                return result
+            with patch.object(ce,'search',side_effect=retrieve):
+                self.assert_eligibility_failure(self.ask(path),path)
+        self.assertEqual(self.calls,[])
 
     def test_both_role_routes_use_verified_current_qdrant(self):
         for role,path in self.paths():
@@ -219,6 +298,7 @@ class CuratedRoleTests(LocalCurated,unittest.TestCase):
             self.login(role);self.assertIn('event: complete',self.ask(path).text)
             saved[role]=self.client.get(path).json()['messages']
         ce.ingest([self.curated_source(self.sources[0]['url'],marker='Violet calibrator revised')])
+        review_manifest(self)
         self.chunk_id=ce.search('violet calibrator')[0]['chunk_id']
         for role,path in self.paths():
             self.login(role);self.assert_eligibility_failure(self.ask(path),path)

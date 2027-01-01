@@ -534,7 +534,7 @@ def _review_receipt_status(c, source):
     return {"status": "exact_review_recorded", "approval_sha256": row["approval_sha256"]}
 
 
-def _check_review_membership(c, tenant):
+def _review_membership(c, tenant, *, require_current=True):
     try:
         # Refuse partial totals and bound the receipt/anchor scans separately.
         params = {"t": tenant, "limit": MAX_INVENTORY_VERSIONS + 1, "bytes": review_receipts.MAX_RECEIPT_BYTES}
@@ -545,9 +545,13 @@ def _check_review_membership(c, tenant):
         anchors = _receipt_anchors(c, tenant)
         if any(len(rows) > MAX_INVENTORY_VERSIONS for rows in (receipts, sources, anchors)):
             raise ValueError("Review membership exceeds bounded inventory.")
-        review_receipts.reconcile(receipts, sources, anchors)
+        return review_receipts.reconcile(receipts, sources, anchors, require_current=require_current)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise HTTPException(409, REVIEW_RECEIPT_ERROR) from None
+
+
+def _check_review_membership(c, tenant):
+    _review_membership(c, tenant)
     _check_quarantine_receipts(c, tenant)
 
 
@@ -997,13 +1001,48 @@ def _clinvar_version_floor(c, tenant, url):
             fingerprints.add(digest)
 
     try:
-        rows = c.execute(text(
-            "SELECT s.id,s.version_sha256,s.status,d.snapshot_json,d.snapshot_sha256 "
-            "FROM dev_evidence_sources s JOIN dev_evidence_discovery d ON d.source_id=s.id "
-            "WHERE s.tenant=:t AND s.url=:u AND s.reviewed_at IS NOT NULL"),
-            {"t": tenant, "u": canonical}).mappings().all()
+        # Locate the identity from independently recorded receipt payloads,
+        # not only the mutable source URL or an inner-joined discovery row.
+        # Permit explicitly reviewable pre-receipt active versions here (not
+        # at any retrieval boundary); never ignore a missing recorded anchor.
+        recorded = _review_membership(c, tenant, require_current=False)
+        expected = {identifier for identifier, (_, payload) in recorded.items()
+                    if payload["url"] == canonical}
+        params = {"t": tenant, "u": canonical, "limit": MAX_INVENTORY_VERSIONS + 1}
+        join = (" FROM dev_evidence_sources s LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+                "LEFT JOIN dev_users v ON v.id=s.reviewed_by "
+                "WHERE s.tenant=:t AND s.url=:u")
+        count, size = c.execute(text("SELECT count(*),coalesce(sum("
+            "length(CAST(s.body AS BLOB))+coalesce(length(CAST(d.snapshot_json AS BLOB)),0)),0)" + join),
+            params).one()
+        if count > MAX_INVENTORY_VERSIONS or size > MAX_INVENTORY_BYTES:
+            raise ValueError("ClinVar history exceeds bounded inventory.")
+        rows = c.execute(text("SELECT s.id,s.tenant,s.url,s.version,s.version_sha256,s.content_sha256,"
+            "s.created_by,s.created_at,s.reviewed_by,s.reviewed_at,s.status,d.snapshot_json,d.snapshot_sha256,"
+            "v.tenant AS reviewer_tenant" + join + " LIMIT :limit"), params).mappings().all()
         for row in rows:
+            identifier = row["id"]
+            pinned = recorded.get(identifier)
+            if pinned is not None:
+                review_receipts.verify_historical_source(pinned, row)
+                if row["reviewer_tenant"] != tenant:
+                    raise ValueError("Historical ClinVar review identity differs.")
+                expected.remove(identifier)
+            elif row["reviewed_at"] is None and row["reviewed_by"] is None:
+                continue  # Pending or never-reviewed manual withdrawal.
+            else:
+                # Legacy approved history cannot be independently pinned
+                # retroactively. Require its original recorded approval and
+                # the immutable intake hash before deriving even a floor.
+                anchor = c.execute(text("SELECT 1 FROM dev_audit WHERE tenant=:t AND actor_id=:a "
+                    "AND event='approve_evidence_source' AND resource_type='evidence_source' AND resource_id=:i LIMIT 1"),
+                    {"t": tenant, "a": row["reviewed_by"], "i": identifier}).scalar()
+                if row["reviewer_tenant"] != tenant or not anchor or row["reviewed_at"] is None:
+                    raise ValueError("Legacy ClinVar history has no matching approval.")
+                _checked_chunks(_source(c, identifier, tenant))
             original = _provenance(row)
+            if original is None:
+                continue  # An exact reviewed manual version establishes no metadata floor.
             include(original)
             observations = c.execute(text(
                 "SELECT * FROM dev_evidence_observations WHERE source_id=:s "
@@ -1016,7 +1055,9 @@ def _clinvar_version_floor(c, tenant, url):
                         ("metadata_changed_quarantined", observation["observed_at"])):
                     raise ValueError("Invalid ClinVar quarantine lineage.")
                 include(candidate)
-    except (ValueError, TypeError, KeyError):
+        if expected:
+            raise ValueError("Recorded ClinVar source identity is missing or moved.")
+    except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
         raise HTTPException(409, "Stored ClinVar version lineage requires integrity review.") from None
     return canonical, floor, fingerprints
 

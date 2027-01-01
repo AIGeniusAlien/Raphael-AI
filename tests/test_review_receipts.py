@@ -1,6 +1,6 @@
 """Pure exact local approval receipt checks, synthetic metadata only."""
 import unittest
-from pubmed.review_receipts import approval_payload, encode, reconcile, state_digest, verify, verify_source
+from pubmed.review_receipts import approval_payload, encode, reconcile, state_digest, verify, verify_source, verify_historical_source
 
 
 def source(**updates):
@@ -51,3 +51,18 @@ class ReceiptTests(unittest.TestCase):
         reconcile([receipt(state="revoked")], [source(status="revoked")], [anchor])
         with self.assertRaises(ValueError):
             reconcile([receipt(state="revoked")], [source()], [anchor])
+
+    def test_historical_receipt_pins_closed_version_and_legacy_exception_preserves_anchors(self):
+        closed = source(status="revoked")
+        anchor = {"resource_id":17,"actor_id":4}
+        records = reconcile([receipt(closed,state="revoked")],[closed],[anchor],require_current=False)
+        verify_historical_source(records[17],closed)
+        for change in ({"snapshot_sha256":None},{"url":"https://example.org/alias"},
+                       {"reviewed_at":None},{"status":"superseded"},{"version_sha256":"0"*64}):
+            with self.assertRaises(ValueError):
+                verify_historical_source(records[17],dict(closed,**change))
+        self.assertEqual(reconcile([], [source()], [], require_current=False), {})
+        with self.assertRaises(ValueError):
+            reconcile([], [source()], [anchor], require_current=False)
+        with self.assertRaises(ValueError):
+            reconcile([], [], [anchor], require_current=False)

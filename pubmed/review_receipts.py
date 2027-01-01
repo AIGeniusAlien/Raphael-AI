@@ -102,12 +102,15 @@ def verify_source(row, source):
         raise ValueError("Exact approved version differs from recorded review.")
 
 
-def reconcile(receipts, sources, anchors):
+def reconcile(receipts, sources, anchors, *, require_current=True):
     """Compare all recorded receipt states/IDs, and every current approved ID.
 
     Sources are intentionally lightweight membership rows. Full exact version
     checks remain at matched/citation/dispatch boundaries, keeping unrelated
     nonmatching excerpt content out of search candidate verification.
+    A narrowly scoped historical/migration caller may allow a never-pinned
+    legacy active approval, but recorded receipt/anchor membership is still
+    mandatory. Return verified immutable identity metadata for history checks.
     """
     states = {row["id"]: row["status"] for row in sources}
     recorded = {}
@@ -116,11 +119,11 @@ def reconcile(receipts, sources, anchors):
         identifier = row["source_id"]
         if identifier in recorded or states.get(identifier) != row["state"]:
             raise ValueError("Receipt/source membership differs.")
-        recorded[identifier] = (row["state"], payload["reviewed_by"])
-    if {i for i, state in states.items() if state == "approved"} != {
+        recorded[identifier] = (row["state"], payload)
+    if require_current and {i for i, state in states.items() if state == "approved"} != {
             i for i, (state, _) in recorded.items() if state == "approved"}:
         raise ValueError("An approved source has no recorded receipt.")
-    expected = {i: actor for i, (_, actor) in recorded.items()}
+    expected = {i: payload["reviewed_by"] for i, (_, payload) in recorded.items()}
     for anchor in anchors:
         identifier = anchor["resource_id"]
         if identifier not in expected or expected[identifier] != anchor["actor_id"]:
@@ -128,3 +131,15 @@ def reconcile(receipts, sources, anchors):
         del expected[identifier]
     if expected:
         raise ValueError("Receipt audit anchor missing.")
+    return recorded
+
+
+def verify_historical_source(recorded, source):
+    """Verify exact historical receipt content regardless of disposition.
+
+    Only accept the verified (state, payload) pair returned by reconcile().
+    A closed receipt is not permission to retrieve or reapprove the excerpt.
+    """
+    state, payload = recorded
+    if state != source["status"] or payload != approval_payload(source):
+        raise ValueError("Exact historical version differs from recorded review.")

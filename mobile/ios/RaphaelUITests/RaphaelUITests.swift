@@ -245,7 +245,7 @@ final class RaphaelUITests: XCTestCase {
         var flags:[String:Any] = ["application_state":app.state.rawValue,
             "native_privacy_cover_ax":app.staticTexts["Private workspace hidden"].exists,
             "native_sections_ax":app.buttons["Patient sections"].exists,
-            "native_recovery_ax":app.buttons["Verify session and recover workspace"].exists,
+            "native_recovery_ax":app.buttons["native-verify-recover"].exists,
             "native_notice_ax":app.staticTexts["synthetic-notice"].exists,
             "sign_in_button_ax":app.buttons["Sign in"].exists,
             "ocr_available":false]
@@ -318,9 +318,11 @@ final class RaphaelUITests: XCTestCase {
         // Accept only its explicit existing recovery UI,then prove the actual
         // authenticated web workspace after one real user retry. Never bypass
         // sign-in or accept a native-only identity as web-session proof.
-        if !resumed && app.buttons["Verify session and recover workspace"].exists {
-            try tapHeader(app.buttons["Verify session and recover workspace"])
-            resumed = identity.waitForExistence(timeout:45)
+        if !resumed && app.buttons["native-verify-recover"].exists {
+            let recover = app.buttons["native-verify-recover"]
+            try requireUI(recover.isEnabled && recover.isHittable,"The dedicated recovery control must be actionable.")
+            try tapHeader(recover)
+            resumed = identity.waitForExistence(timeout:60)
             print("::notice title=Raphael native background recovery::Explicit user verification after reported WebKit process termination;authenticated web identity remains required.")
         } else if !resumed && problem.exists && problem.label.hasPrefix("The secure web session stopped.") {
             try tapHeader(app.buttons["Retry this section"])

@@ -105,7 +105,112 @@ final class ServerConfigurationTests: XCTestCase {
         XCTAssertNil(previous.uiDelegate)
         XCTAssertNil(session.webView.url)
         XCTAssertTrue(session.webView.navigationDelegate === session)
+        session.webViewWebContentProcessDidTerminate(previous)
+        session.webViewWebContentProcessDidTerminate(session.webView)
+        XCTAssertFalse(session.workspaceNeedsRecovery, "Unauthenticated or discarded callbacks cannot reveal recovery state.")
     }
+    @MainActor
+    func testCookieHandoffDeadlineDoesNotWaitForOrAcceptLateCallback() async {
+        let immediate = await NativeCookieHandoff.wait(timeout: .seconds(1)) { done in
+            done()
+            done() // An erroneous duplicate callback cannot resume twice.
+        }
+        XCTAssertTrue(immediate)
+        var late: (@MainActor () -> Void)?
+        let timedOut = await NativeCookieHandoff.wait(timeout: .milliseconds(25)) { done in
+            late = done
+        }
+        XCTAssertFalse(timedOut)
+        XCTAssertNotNil(late)
+        late?()
+        late?()
+        let next = await NativeCookieHandoff.wait(timeout: .seconds(1)) { done in done() }
+        XCTAssertTrue(next, "A discarded callback cannot poison a new handoff.")
+    }
+
+    @MainActor
+    private func nativeSignInFixturePolicy() throws -> Data {
+        try JSONSerialization.data(withJSONObject: [
+            "scope": "development", "api_version": "1",
+            "policy_sha256": String(repeating:"a",count:64),
+            "operator_paused": false, "capabilities": NSNull(),
+            "public_distribution_authorized": false, "clinical_production_authorized": false
+        ])
+    }
+
+    @MainActor
+    func testIncompleteSignInRevokesOnlyCapturedCookieAndReportsUnconfirmedCleanup() async throws {
+        let configuration = try XCTUnwrap(ServerConfiguration(urlString:"https://raphael.example.org",boundHost:"raphael.example.org"))
+        let policy = try nativeSignInFixturePolicy()
+        let identity = Data(#"{"id":1,"tenant":"synthetic","username":"fixture","role":"patient"}"#.utf8)
+        // Both a failed post-login verification and a malformed successful login
+        // must compensate. A failed revocation must never be claimed successful.
+        for (malformed, logoutConfirmed, expectedPaths) in [
+            (false, true, ["api/dev/release-policy","api/dev/login","api/dev/session","api/dev/logout"]),
+            (true, true, ["api/dev/release-policy","api/dev/login","api/dev/logout"]),
+            (false, false, ["api/dev/release-policy","api/dev/login","api/dev/session","api/dev/logout"])
+        ] {
+            var paths: [String] = []
+            let session = PatientWebSession(configuration:configuration,requestTransport:{ path,body,cookie,_ in
+                paths.append(path)
+                let url = configuration.origin.appendingPathComponent(path)
+                var headers = ["Content-Type":"application/json"]
+                var data = Data("{}".utf8)
+                switch path {
+                case "api/dev/release-policy":
+                    XCTAssertNil(cookie);data = policy
+                case "api/dev/login":
+                    XCTAssertNil(cookie);XCTAssertNotNil(body)
+                    headers["Set-Cookie"] = "raphael_dev_session=synthetic-parser-fixture; HttpOnly; Max-Age=28800; Path=/api/dev; SameSite=strict; Secure"
+                    data = malformed ? Data("{}".utf8) : identity
+                case "api/dev/session":
+                    XCTAssertEqual(cookie?.value,"synthetic-parser-fixture")
+                    throw URLError(.timedOut)
+                case "api/dev/logout":
+                    XCTAssertEqual(cookie?.value,"synthetic-parser-fixture")
+                    XCTAssertEqual(cookie?.path,"/api/dev")
+                    XCTAssertTrue(cookie?.isHTTPOnly == true && cookie?.isSecure == true)
+                    XCTAssertEqual(body,Data("{}".utf8))
+                    if !logoutConfirmed { throw URLError(.notConnectedToInternet) }
+                default: XCTFail("Unexpected native request");throw URLError(.badURL)
+                }
+                return (data,try XCTUnwrap(HTTPURLResponse(url:url,statusCode:200,httpVersion:"HTTP/1.1",headerFields:headers)))
+            })
+            let original = session.webView
+            await session.signIn(credentials:Data("{}".utf8))
+            XCTAssertEqual(paths,expectedPaths)
+            XCTAssertNil(session.identity)
+            XCTAssertNil(session.releasePolicy)
+            XCTAssertFalse(session.authenticating)
+            XCTAssertFalse(session.webView === original)
+            XCTAssertNil(session.webView.url)
+            XCTAssertTrue(session.authenticationProblem?.contains("could not complete sign-in") == true)
+            XCTAssertEqual(session.authenticationProblem?.contains("revocation could not be confirmed"),!logoutConfirmed)
+            await session.checkAuthentication()
+            XCTAssertEqual(paths,expectedPaths,"Discarded sign-in must not continue checking or retrying.")
+        }
+    }
+
+    @MainActor
+    func testUnknownLoginOutcomeDoesNotReplayCredentialsOrClaimServerRevocation() async throws {
+        let configuration = try XCTUnwrap(ServerConfiguration(urlString:"https://raphael.example.org",boundHost:"raphael.example.org"))
+        let policy = try nativeSignInFixturePolicy()
+        var paths: [String] = []
+        let session = PatientWebSession(configuration:configuration,requestTransport:{ path,_,cookie,_ in
+            paths.append(path)
+            XCTAssertNil(cookie)
+            if path == "api/dev/login" { throw URLError(.timedOut) }
+            XCTAssertEqual(path,"api/dev/release-policy")
+            return (policy,try XCTUnwrap(HTTPURLResponse(url:configuration.origin.appendingPathComponent(path),statusCode:200,httpVersion:"HTTP/1.1",headerFields:["Content-Type":"application/json"])))
+        })
+        await session.signIn(credentials:Data("{}".utf8))
+        XCTAssertEqual(paths,["api/dev/release-policy","api/dev/login"])
+        XCTAssertNil(session.identity)
+        XCTAssertFalse(session.authenticating)
+        XCTAssertTrue(session.authenticationProblem?.contains("Server session creation or revocation could not be confirmed") == true)
+        XCTAssertTrue(session.authenticationProblem?.contains("Review active sessions") == true)
+    }
+
     func testHTTPSOriginAndMatchingBoundHostAreRequired() {
         XCTAssertNotNil(ServerConfiguration(urlString: "https://raphael.example.org", boundHost: "raphael.example.org"))
         for value in ["http://raphael.example.org", "https://user:password@raphael.example.org", "https://raphael.example.org/private", "https://raphael.example.org?token=synthetic", "https://raphael.example.org#section", "https://raphael.example.org:8443", "https://your-authorized-host.invalid", "https://localhost"] {

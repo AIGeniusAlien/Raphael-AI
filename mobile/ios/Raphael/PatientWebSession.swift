@@ -21,7 +21,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     private var authenticationEpoch = 0
     private var foregroundProbeEpoch = 0
     @Published private(set) var workspaceNeedsRecovery = false
-    private var recoveringWorkspace = false
+    @Published private(set) var recoveringWorkspace = false
     private static let recoveryProblem = "The secure web session stopped. Retry replaces this private workspace; unsaved changes may be lost."
     private var nativeCookie: HTTPCookie?
     @Published private(set) var nativeExportSummary: NativeExportSummary?
@@ -35,8 +35,14 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     @Published var externalSource: URL?
     @Published private(set) var currentSection: PatientSection = .dashboard
 
-    init(configuration: ServerConfiguration) {
+    // Internal dependency injection for deterministic native unit tests. The
+    // application initializer uses the real ephemeral HTTPS transport.
+    typealias RequestTransport = @MainActor (String, Data?, HTTPCookie?, Int) async throws -> (Data, HTTPURLResponse)
+    private let requestTransport: RequestTransport?
+
+    init(configuration: ServerConfiguration, requestTransport: RequestTransport? = nil) {
         self.configuration = configuration
+        self.requestTransport = requestTransport
         self.webView = Self.makeWebView()
         super.init()
         configureWebView()
@@ -136,6 +142,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     func retry() {
+        guard !recoveringWorkspace, !authenticating else { return }
         if workspaceNeedsRecovery { Task { await recoverWorkspace() } }
         else { open(currentSection) }
     }
@@ -155,7 +162,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     /// state and never changes the document. Do not await an unresponsive WK
     /// callback:the independent deadline always makes recovery visible.
     private func probeForegroundWorkspace() {
-        guard identity != nil, !authenticating, !recoveringWorkspace else { return }
+        guard identity != nil, !authenticating, !recoveringWorkspace, !workspaceNeedsRecovery else { return }
         foregroundProbeEpoch += 1
         let probe = foregroundProbeEpoch
         let auth = authenticationEpoch
@@ -169,7 +176,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
                       probe == self.foregroundProbeEpoch, self.identity != nil else { return }
                 if error == nil, (value as? Bool) == true {
                     self.foregroundProbeEpoch += 1
-                    if self.problem == Self.recoveryProblem { self.workspaceNeedsRecovery = false; self.problem = nil }
+                    // A terminated/unmounted workspace cannot be revived by a late probe.
                 } else { self.markWorkspaceStopped() }
             }
         }
@@ -183,7 +190,11 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     private func markWorkspaceStopped() {
+        guard identity != nil else { return }
         foregroundProbeEpoch += 1
+        navigationEpoch += 1
+        cancelRecordSelection()
+        finishConfirmation(false)
         recoveringWorkspace = false
         workspaceNeedsRecovery = true
         loading = false
@@ -195,10 +206,11 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     /// mount ONE fresh private WK context and restore its scoped HttpOnly cookie.
     /// A late callback cannot revive a revoked/changed/discarded session.
     private func recoverWorkspace() async {
-        guard !recoveringWorkspace, !authenticating, let expected = identity else { return }
+        guard workspaceNeedsRecovery, !recoveringWorkspace, !authenticating, let expected = identity else { return }
         foregroundProbeEpoch += 1
         let attempt = foregroundProbeEpoch
         recoveringWorkspace = true
+        problem = "Verifying the same secure session before reopening the workspace."
         let auth = authenticationEpoch
         do {
             let (data, response) = try await request("api/dev/session")
@@ -226,24 +238,17 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
             problem = "Restoring the private workspace. Unsaved changes from the stopped view may be lost."
             let view = webView
             let probe = foregroundProbeEpoch
-            view.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) { [weak self, weak view] in
-                Task { @MainActor in
-                    guard let self, let view, self.webView === view,
-                          self.authenticationEpoch == auth, self.identity == expected,
-                          self.foregroundProbeEpoch == probe, self.recoveringWorkspace else { return }
-                    self.recoveringWorkspace = false
-                    self.problem = nil
-                    self.open(self.currentSection)
-                }
+            let installed = await NativeCookieHandoff.install(cookie, in: view)
+            guard webView === view, authenticationEpoch == auth, identity == expected,
+                  foregroundProbeEpoch == probe, recoveringWorkspace else { return }
+            guard installed else {
+                markWorkspaceStopped()
+                problem = "The secure web session stopped. The new private browser did not respond; retry when ready. Unsaved changes may be lost."
+                return
             }
-            Task { @MainActor [weak self, weak view] in
-                do { try await Task.sleep(for:.seconds(8)) } catch { return }
-                guard let self, let view, self.webView === view,
-                      self.authenticationEpoch == auth, self.foregroundProbeEpoch == probe,
-                      self.recoveringWorkspace else { return }
-                self.recoveringWorkspace = false
-                self.markWorkspaceStopped()
-            }
+            recoveringWorkspace = false
+            problem = nil
+            open(currentSection)
         } catch {
             guard auth == authenticationEpoch, identity == expected,
                   attempt == foregroundProbeEpoch, recoveringWorkspace else { return }
@@ -384,6 +389,8 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     private func request(_ path: String, body: Data? = nil, maximumBytes: Int = 65536) async throws -> (Data, HTTPURLResponse) {
+        let scopedCookie = nativeCookie.flatMap { NativeIdentity.accepts($0, origin: self.configuration.origin) ? $0 : nil }
+        if let requestTransport { return try await requestTransport(path, body, scopedCookie, maximumBytes) }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
@@ -399,7 +406,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         request.setValue(self.configuration.origin.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")), forHTTPHeaderField: "Origin")
         // Native authentication must not await a not-yet-mounted WebKit process.
         // This private cookie is memory-only and scoped identically to WebKit.
-        let scoped = nativeCookie.map { NativeIdentity.accepts($0, origin: self.configuration.origin) ? [$0] : [] } ?? []
+        let scoped = scopedCookie.map { [$0] } ?? []
         for (key, value) in HTTPCookie.requestHeaderFields(with: scoped) { request.setValue(value, forHTTPHeaderField: key) }
         if let body {
             request.httpMethod = "POST"
@@ -419,50 +426,76 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 
     func signIn(credentials: Data) async {
-        guard !authenticating else { return }
+        guard !authenticating, identity == nil else { return }
         authenticating = true
         authenticationStatus = "Connecting securely"
         authenticationProblem = nil
         authenticationEpoch += 1
         let epoch = authenticationEpoch
         defer { authenticating = false }
+        var loginSubmitted = false
         do {
             let (policyData, policyResponse) = try await request("api/dev/release-policy")
             guard policyResponse.statusCode == 200, policyResponse.mimeType == "application/json" else { throw URLError(.badServerResponse) }
             let policy = try NativeReleasePolicy.validated(policyData)
             guard epoch == authenticationEpoch else { return }
             releasePolicy = policy
+            loginSubmitted = true
             let (data, response) = try await request("api/dev/login", body: credentials)
             guard epoch == authenticationEpoch else { return }
             guard response.statusCode == 200 else {
                 authenticationProblem = response.statusCode == 429 ? "Too many sign-in attempts. Wait before trying again." : "Sign-in was not accepted (HTTP \(response.statusCode)). Check your organization and credentials."
                 return
             }
-            let user = try JSONDecoder().decode(NativeIdentity.self, from: data)
-            guard ["patient", "clinician", "org_admin"].contains(user.role), !policy.sections(role: user.role).isEmpty else { throw URLError(.badServerResponse) }
             let headers = response.allHeaderFields.reduce(into: [String:String]()) { result, pair in
                 if let key = pair.key as? String, let value = pair.value as? String { result[key] = value }
             }
             let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: configuration.origin)
                 .filter { NativeIdentity.accepts($0, origin: configuration.origin) }
             guard cookies.count == 1 else { throw URLError(.badServerResponse) }
-            authenticationStatus = "Verifying your session"
+            // Capture the scoped token before parsing identity so a malformed
+            // successful login can also be compensated with the exact session.
             nativeCookie = cookies[0]
+            let user = try JSONDecoder().decode(NativeIdentity.self, from: data)
+            guard ["patient", "clinician", "org_admin"].contains(user.role), !policy.sections(role: user.role).isEmpty else { throw URLError(.badServerResponse) }
+            authenticationStatus = "Verifying your session"
             let (sessionData, sessionResponse) = try await request("api/dev/session")
             guard sessionResponse.statusCode == 200,
                   try JSONDecoder().decode(NativeIdentity.self, from: sessionData) == user else { throw URLError(.userAuthenticationRequired) }
-            guard epoch == authenticationEpoch else { await clearAuthentication(); return }
+            guard epoch == authenticationEpoch else { return }
             // The native server session is already verified. Mount the single
             // workspace now so WebKit can complete its cookie-process handoff.
             identity = user
             authenticationStatus = "Opening workspace"
-            await webView.configuration.websiteDataStore.httpCookieStore.setCookie(cookies[0])
-            guard epoch == authenticationEpoch else { await clearAuthentication(); return }
+            let view = webView
+            let probe = foregroundProbeEpoch
+            let installed = await NativeCookieHandoff.install(cookies[0], in: view)
+            guard epoch == authenticationEpoch else { return }
+            guard installed, webView === view, foregroundProbeEpoch == probe, !workspaceNeedsRecovery else {
+                throw URLError(.timedOut)
+            }
             open(.dashboard)
         } catch {
+            guard epoch == authenticationEpoch else { return }
             let code = (error as NSError).code
+            // A successful POST may have issued a session even when the
+            // following verification or browser handoff fails. Never retry a
+            // credential POST (especially a one-time recovery code). Hide the
+            // workspace first; revoke only the captured scoped cookie.
+            identity = nil
+            discardLocalWorkspace()
+            var revocationUnconfirmed = loginSubmitted
+            if nativeCookie != nil {
+                authenticationStatus = "Revoking incomplete sign-in"
+                do {
+                    let (_, response) = try await request("api/dev/logout", body: Data("{}".utf8))
+                    revocationUnconfirmed = response.statusCode != 200 && response.statusCode != 401
+                } catch { revocationUnconfirmed = true }
+            }
+            guard epoch == authenticationEpoch else { return }
             await clearAuthentication()
-            authenticationProblem = "Release policy or secure service verification failed. The secure service could not complete sign-in (error \(code)). Check your connection and service configuration, then try again."
+            let suffix = revocationUnconfirmed ? " Server session creation or revocation could not be confirmed. Review active sessions after signing in again." : ""
+            authenticationProblem = "Release policy or secure service verification failed. The secure service could not complete sign-in (error \(code)). Check your connection and service configuration, then try again." + suffix
         }
     }
 
@@ -567,7 +600,7 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
         problem = "This section could not load. Check your connection and try again. No records are available offline."
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        guard webView === self.webView else { return }
+        guard webView === self.webView, identity != nil else { return }
         // This is the already-stopped old context while the user's recovery
         // request is being verified. Its late notification must not cancel the
         // new attempt. A death during the fresh cookie handoff still fails closed.
@@ -646,6 +679,45 @@ final class PatientWebSession: NSObject, ObservableObject, WKNavigationDelegate,
     }
 }
 
+
+/// A WebKit cookie callback may never fire when its process terminates.
+/// The independent deadline completes this bridge exactly once. A late
+/// callback cannot turn a timed-out handoff into success; the caller still
+/// verifies the current view, authentication epoch and foreground epoch.
+@MainActor
+enum NativeCookieHandoff {
+    @MainActor private final class Completion {
+        private var continuation: CheckedContinuation<Bool, Never>?
+        var deadline: Task<Void, Never>?
+        init(_ continuation: CheckedContinuation<Bool, Never>) { self.continuation = continuation }
+        func finish(_ result: Bool) {
+            guard let continuation else { return }
+            self.continuation = nil
+            deadline?.cancel()
+            deadline = nil
+            continuation.resume(returning: result)
+        }
+    }
+
+    static func wait(timeout: Duration, start: (@escaping @MainActor () -> Void) -> Void) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let completion = Completion(continuation)
+            completion.deadline = Task { @MainActor in
+                do { try await Task.sleep(for: timeout) } catch { return }
+                completion.finish(false)
+            }
+            start { completion.finish(true) }
+        }
+    }
+
+    static func install(_ cookie: HTTPCookie, in view: WKWebView) async -> Bool {
+        await wait(timeout: .seconds(15)) { done in
+            view.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) {
+                Task { @MainActor in done() }
+            }
+        }
+    }
+}
 
 /// The public Objective-C selector handles promises without the optional Swift
 /// overlay absent from the observed Xcode16.4/iOS18.5 simulator runtime.

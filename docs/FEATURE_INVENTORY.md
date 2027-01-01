@@ -214,3 +214,5 @@ PR #34 exact CI passed 722 Python, 113 Node, 13 Chromium, six mobile-source,
 This candidate requires fresh CI and operator provisioning of a separate
 reviewed receipt/pin before curated Qdrant use. No canonical requirement
 promotion, external source authentication, clinical or release validation.
+
+> 2027-01-01 exact local source review receipt candidate (KNOW-017/019/021/022/023/026, MK-001/002/010/012, CORE-006, CI-008): [separate exact review record, audit anchor and lifecycle eligibility across local genomic/registry and manual evidence](JAN01_LOCAL_EVIDENCE_REVIEW_RECEIPTS.md). PR #35 exact CI passed 736 Python, 113 Node, 13 Chromium, six mobile-source, 32 native simulator cases, scoped dependency audit and engineering watch. Fresh candidate CI required; no clinical validation or canonical requirement promotion.

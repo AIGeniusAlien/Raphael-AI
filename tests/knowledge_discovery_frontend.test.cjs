@@ -669,7 +669,7 @@ test('packet queues manual and discovery-linked excerpts locally, then submits e
   assert.equal(payload.sources[1].url,candidate.records[0].url);
   assert.equal(c.elements.get('packet-clear').disabled,true);
   finish({status:200,data:{results:payload.sources.map((x,i)=>({id:i+1,item:i+1,title:x.title,version:1,status:'pending',deduplicated:false})),
-    packet_id:17,manifest_sha256:"a".repeat(64),created_pending:2,deduplicated:0,auto_approved:false,indexed:false}});
+    packet_id:17,manifest_sha256:"a".repeat(64),intake_audit_status:"exact_intake_audit_recorded",created_pending:2,deduplicated:0,auto_approved:false,indexed:false}});
   await turn();await turn();
   assert.match(c.elements.get('packet-count').textContent,/No queued/);
   assert.match(c.elements.get('status').textContent,/2 new pending versions/);
@@ -693,7 +693,7 @@ test('failed packet keeps queued excerpts, duplicate URL blocks, session loss cl
 });
 
 const historySummary={packet_id:17,submitted_by_account_id:2,created_at:'2027-01-01T00:00:00Z',item_count:1,manifest_sha256:'a'.repeat(64),
-  created_pending:1,deduplicated:0,auto_approved:false,indexed:false};
+  created_pending:1,deduplicated:0,auto_approved:false,indexed:false,intake_audit_status:'exact_intake_audit_recorded'};
 const historyDetail={...historySummary,items:[{item:1,source_id:7,version:1,version_sha256:'b'.repeat(64),snapshot_sha256:null,
   title:'<img src=x> synthetic',status_at_intake:'pending',current_status:'approved',deduplicated:false}]};
 test('history explicitly loads recorded membership and separates historical and current state',async()=>{
@@ -709,6 +709,7 @@ test('history explicitly loads recorded membership and separates historical and 
   assert.ok(detail.includes('<img src=x> synthetic'));
   assert.ok(detail.some(t=>t.includes('at intake: pending · current status: approved')));
   assert.ok(detail.includes('Open current source version'));
+  assert.ok(detail.includes('Exact local intake audit recorded'));
   assert.equal(c.calls.filter(x=>x.options.method==='POST').length,0);
 });
 test('history rejects mismatched manifest and clears displayed detail on session loss',async()=>{
@@ -837,4 +838,20 @@ test('ClinVar enriched source detail separates initial fixed discovery and exact
     assert.equal(rendered.some(t=>t.includes('Recorded metadata query:')),!enriched);
     assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
   }
+});
+
+test('packet history distinguishes legacy unpinned intake and rejects changed audit status',async()=>{
+  const legacy={...historySummary,intake_audit_status:'legacy_manifest_unpinned'};
+  let status='legacy_manifest_unpinned';
+  const c=controller(false,path=>path.endsWith('/source-packets')
+    ? {status:200,data:{packets:[legacy],next_before:null}}
+    : {status:200,data:{...historyDetail,intake_audit_status:status}});
+  await turn();c.elements.get('packet-history-refresh').listeners.click();await turn();
+  const button=c.elements.get('packet-history').children[0].children[1];
+  button.listeners.click();await turn();
+  assert.ok(texts(c.elements.get('packet-history-detail')).some(t=>t.includes('original manifest digest was not separately recorded')));
+  status='exact_intake_audit_recorded';
+  button.listeners.click();await turn();
+  assert.equal(c.elements.get('packet-history-detail').children.length,0);
+  assert.match(c.elements.get('status').textContent,/mismatched/);
 });

@@ -6,6 +6,12 @@ import re
 from pubmed.intake_packet import MAX_PACKET_ITEMS
 
 MAX_HISTORY_PAGE = 20
+MAX_PACKET_HISTORY = 1000
+INTAKE_EVENT = "intake_evidence_source_packet"
+LEGACY_RESOURCE = "evidence_source_packet"
+PIN_PREFIX = LEGACY_RESOURCE + ":sha256:"
+PINNED = "exact_intake_audit_recorded"
+LEGACY = "legacy_manifest_unpinned"
 MAX_MANIFEST_BYTES = 16000
 STATUS = {"pending", "approved", "revoked", "superseded"}
 ITEM_KEYS = {"source_id", "version", "version_sha256", "snapshot_sha256",
@@ -69,3 +75,45 @@ def summary(row, items):
             "manifest_sha256": row["manifest_sha256"], "item_count": len(items),
             "created_pending": len(items) - dedup, "deduplicated": dedup,
             "auto_approved": False, "indexed": False}
+
+
+def audit_resource(digest):
+    """Encode the exact new manifest digest in its separate intake audit row."""
+    if not _digest(digest):
+        raise ValueError("Invalid packet audit digest.")
+    return PIN_PREFIX + digest
+
+
+def reconcile_history(headers, anchors):
+    """Check all tenant packet/audit membership, without reading excerpt bodies.
+
+    A legacy intake event proves recorded membership only; the old manifest hash
+    was not independently pinned. Do not silently upgrade such a record.
+    """
+    if len(headers) > MAX_PACKET_HISTORY or len(anchors) > MAX_PACKET_HISTORY:
+        raise ValueError("Packet history exceeds bounded inventory.")
+    expected = {}
+    for header in headers:
+        identifier = header["id"]
+        if (not _positive(identifier) or identifier in expected
+                or not _positive(header["actor_id"]) or not _digest(header["manifest_sha256"])):
+            raise ValueError("Invalid packet header.")
+        expected[identifier] = header
+    result = {}
+    for anchor in anchors:
+        identifier = anchor["resource_id"]
+        if not _positive(identifier) or identifier not in expected:
+            raise ValueError("Unexpected packet audit membership.")
+        header = expected.pop(identifier)
+        if anchor["actor_id"] != header["actor_id"]:
+            raise ValueError("Packet audit actor differs.")
+        resource = anchor["resource_type"]
+        if resource == audit_resource(header["manifest_sha256"]):
+            result[identifier] = PINNED
+        elif resource == LEGACY_RESOURCE:
+            result[identifier] = LEGACY
+        else:
+            raise ValueError("Packet audit digest differs.")
+    if expected:
+        raise ValueError("Packet intake audit missing.")
+    return result

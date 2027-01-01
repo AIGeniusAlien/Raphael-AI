@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from tests import test_evidence_monitoring_api as shared
 from tests.test_pubmed_exact_check import summary
+from tests.test_discovery_provenance import fixed_query
 from pubmed.discovery import publication_record
 from pubmed.research_registries import envelope
 
@@ -29,7 +30,7 @@ class ExactPubMedAPITests(unittest.TestCase):
 
     def discovery(self, at="2026-01-01T00:00:00Z"):
         record=publication_record("123",summary())
-        data=envelope("pubmed","genomic_medicine","Genomic medicine","fixed synthetic topic",[record],[],"Synthetic")
+        data=envelope("pubmed","genomic_medicine","Genomic medicine",fixed_query("pubmed","genomic_medicine"),[record],[],"Synthetic")
         data["retrieved_at"]=at
         with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch(
                 "pubmed.discovery.discover",new=AsyncMock(return_value=data)):

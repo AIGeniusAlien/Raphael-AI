@@ -10,6 +10,7 @@ ROOT=fixtures.ROOT
 from tests.test_clinvar_version import xml
 from tests.test_registry_exact_check import clinvar_item
 from pubmed import research_registries as registries
+from pubmed.provenance import canonical_json, sha256
 
 
 class ClinVarVersionAPITests(unittest.TestCase):
@@ -26,7 +27,7 @@ class ClinVarVersionAPITests(unittest.TestCase):
 
     def summary(self,at="2026-01-01T00:00:00Z"):
         record=registries.clinvar_record("123",clinvar_item(accession="VCV000000123"))
-        data=registries.envelope("clinvar","hbb","Synthetic","fixed",[record],[],"Synthetic")
+        data=registries.envelope("clinvar","hbb","Synthetic",registries.CLINVAR_TOPICS["hbb"][1],[record],[],"Synthetic")
         data["retrieved_at"]=at
         with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch.object(
                 registries,"discover_clinvar",new=AsyncMock(return_value=data)):
@@ -56,7 +57,14 @@ class ClinVarVersionAPITests(unittest.TestCase):
 
     def test_enrichment_pending_review_and_exact_version_observation(self):
         source,summary=self.approved()
-        self.assertEqual(source["discovery_provenance"]["record"]["vcv_accession_version_reported"],"VCV000000123.2")
+        provenance=source["discovery_provenance"]
+        self.assertEqual(provenance["record"]["vcv_accession_version_reported"],"VCV000000123.2")
+        origin=provenance["discovery_origin"]
+        self.assertEqual(origin["snapshot"]["query"],"HBB[gene]")
+        self.assertEqual(origin["snapshot"]["record"]["metadata_sha256"],summary["metadata_sha256"])
+        self.assertEqual(origin["snapshot"]["topic"],"hbb")
+        self.assertEqual(origin["snapshot_sha256"],sha256(canonical_json(origin["snapshot"])))
+        self.assertNotIn(summary["discovery_receipt"],canonical_json(provenance))
         self.assertEqual(self.observe(source,self.summary("2026-12-31T23:59:59Z")).status_code,409)
         hit=self.hits()[0]
         with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch.object(
@@ -102,6 +110,20 @@ class ClinVarVersionAPITests(unittest.TestCase):
         self.assertEqual(self.approve(pending).status_code,409)
         replacement=self.intake(enriched,content="Synthetic enriched replacement.")
         self.approve(replacement).raise_for_status()
+
+    def test_mismatched_exact_mode_never_mints_enrichment_receipt(self):
+        candidate=self.summary()
+        data=registries.envelope("clinvar","hbb","Synthetic","HBB[gene]",
+            [registries.fingerprint({**{k:v for k,v in candidate.items()
+                      if k not in {"metadata_sha256","discovery_receipt"}},
+                      "vcv_accession_version_reported":"VCV000000123.2"})],[],"Synthetic")
+        with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch.object(
+                registries,"recheck_clinvar_version",new=AsyncMock(return_value=data)):
+            r=self.client.post(ROOT+"/discovery/clinvar/version-candidate",json={
+                "discovery_receipt":candidate["discovery_receipt"]})
+            self.assertEqual(r.status_code,503,r.text)
+            self.assertNotIn("discovery_receipt",r.text)
+        self.assertEqual(self.client.get(ROOT+"/sources").json(),[])
 
     def test_mid_request_opt_out_or_session_revocation_does_not_issue_candidate(self):
         candidate=self.summary()

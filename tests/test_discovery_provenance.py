@@ -3,13 +3,20 @@ import json
 import unittest
 
 from pubmed.provenance import DiscoveryReceipts, canonical_json, sha256, candidate_url
+from pubmed.query_identity import pubmed_query
+from pubmed.topic_scope import CATALOGS
+
+
+def fixed_query(provider, topic):
+    terms=CATALOGS[provider][1][topic][1]
+    return pubmed_query(terms) if provider=="pubmed" else terms
 
 
 def discovery(provider="clinicaltrials", topic="gene_therapy", identifier="NCT00000001", **updates):
     record = {"id": identifier, "title": "Synthetic registry research record", "url": candidate_url(provider, identifier),
               "status": "unreviewed_registry_candidate", **updates}
     record["metadata_sha256"] = sha256(canonical_json(record))
-    return {"provider": provider, "specialty": topic, "query": "fixed synthetic topic", "retrieved_at": "2026-12-31T00:00:00+00:00",
+    return {"provider": provider, "specialty": topic, "query": fixed_query(provider,topic), "retrieved_at": "2026-12-31T00:00:00+00:00",
             "clinical_evidence": False, "indexed": False, "records": [record], "excluded": []}
 
 
@@ -20,7 +27,7 @@ class ReceiptTests(unittest.TestCase):
         self.scope = ("alpha", 1, "session-a")
 
     def issue(self, result):
-        return self.cache.issue(result, result["provider"], result["specialty"], self.scope, 10)["records"][0]
+        return self.cache.issue(result, result["provider"], result["specialty"], self.scope, 10, expected_query=fixed_query(result["provider"],result["specialty"]))["records"][0]
 
     def test_snapshot_exact_and_receipt_not_persisted_in_snapshot(self):
         for provider, topic, identifier in (("pubmed", "genomic_medicine", "123"),
@@ -66,6 +73,21 @@ class ReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.issue(result)
         self.assertEqual(len(self.cache.entries), 0)
+
+    def test_wrong_lookup_query_or_server_owned_fields_never_mint_receipts(self):
+        for provider,topic,identifier in (("pubmed","cardiology","123"),
+                ("clinvar","brca2","123"),("clinicaltrials","cardiology","NCT00000001")):
+            result=discovery(provider,topic,identifier)
+            for change in ({"query":"synthetic wrong query"}, {"observation_only":False},
+                           {"receipt_ttl_seconds":999}, {"discovery_origin":{}}):
+                with self.subTest(provider=provider,change=change), self.assertRaises(ValueError):
+                    self.issue({**result, **change})
+            self.assertEqual(len(self.cache.entries),0)
+        result=discovery()
+        with self.assertRaises(ValueError):
+            self.cache.issue(result,"clinicaltrials","gene_therapy",self.scope,1,
+                             expected_query='"cardiology"')
+        self.assertEqual(len(self.cache.entries),0)
 
     def test_metadata_snapshot_hash_changes_when_observation_changes(self):
         result=discovery("clinvar","hbb","123",accession_reported="VCV000000123.1")

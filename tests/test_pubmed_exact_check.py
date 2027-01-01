@@ -66,8 +66,8 @@ class ExactPubMedTests(unittest.TestCase):
             data=envelope("pubmed","genomic_medicine","Genomic medicine","exact PMID 123",[record],[],"Synthetic")
             if types!=["Review"]:
                 with self.assertRaises(ValueError):
-                    cache.issue(data,"pubmed","genomic_medicine",scope,1)
-            issued=cache.issue(data,"pubmed","genomic_medicine",scope,1,observation_binding=binding)
+                    cache.issue(data,"pubmed","genomic_medicine",scope,1,expected_query=data["query"])
+            issued=cache.issue(data,"pubmed","genomic_medicine",scope,1,expected_query=data["query"],observation_binding=binding)
             self.assertTrue(issued["observation_only"])
             token=issued["records"][0]["discovery_receipt"]
             for wrong in (None,(43,"a"*64),(42,"b"*64)):
@@ -80,7 +80,7 @@ class ExactPubMedTests(unittest.TestCase):
             self.assertNotIn(token,stored)
         ordinary=publication_record("123",summary())
         data=envelope("pubmed","genomic_medicine","Genomic medicine","topic",[ordinary],[],"Synthetic")
-        result=cache.issue(data,"pubmed","genomic_medicine",scope,1)
+        result=cache.issue(data,"pubmed","genomic_medicine",scope,1,expected_query=data["query"])
         self.assertNotIn("observation_only",result)
         self.assertEqual(cache.resolve(result["records"][0]["discovery_receipt"],scope,ordinary["url"]),
                          cache.resolve(result["records"][0]["discovery_receipt"],scope,ordinary["url"],observation_binding=binding))

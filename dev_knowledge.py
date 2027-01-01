@@ -1408,6 +1408,7 @@ def install_knowledge(app, ctx):
                               body: DiscoveryIn, request: Request, user=Depends(ctx.clinician)):
         nonlocal next_discovery
         from pubmed.discovery import discover
+        from pubmed.query_identity import pubmed_query
         from pubmed.specialty_catalog import SPECIALTIES
         from pubmed.research_registries import CLINVAR_TOPICS, TRIAL_TOPICS, discover_clinvar, discover_trials
         from dev_account import session_active
@@ -1441,7 +1442,9 @@ def install_knowledge(app, ctx):
                     raise HTTPException(503, "Public metadata discovery was disabled.")
                 ctx.audit(c, user, provider + "_bibliographic_discovery", "evidence_source")
             try:
-                return receipts.issue(result, provider, body.specialty, receipt_scope(request, user), body.limit)
+                return receipts.issue(result, provider, body.specialty, receipt_scope(request, user), body.limit,
+                                      expected_query=(pubmed_query(catalog[body.specialty][1]) if provider == "pubmed"
+                                                      else catalog[body.specialty][1]))
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise HTTPException(503, "Public metadata provenance unavailable; no evidence was indexed.") from None
         finally:
@@ -1452,6 +1455,7 @@ def install_knowledge(app, ctx):
         nonlocal next_discovery
         from dev_account import session_active
         from pubmed.research_registries import recheck_clinvar_version
+        from pubmed.query_identity import exact_query
         if not discovery_enabled():
             raise HTTPException(503, "Public metadata discovery is disabled.")
         scope = receipt_scope(request, user)
@@ -1491,7 +1495,9 @@ def install_knowledge(app, ctx):
                     raise HTTPException(409, "Discovery candidate changed; repeat discovery.")
                 ctx.audit(c, user, "clinvar_version_candidate", "evidence_source")
             try:
-                return receipts.issue(result, "clinvar", topic, scope, 1)
+                return receipts.issue(result, "clinvar", topic, scope, 1,
+                                      expected_query=exact_query("clinvar", identifier, version=True),
+                                      origin_snapshot=original)
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise HTTPException(503, "Version provenance unavailable; no evidence was indexed.") from None
         finally:
@@ -1533,6 +1539,7 @@ def install_knowledge(app, ctx):
         nonlocal next_discovery
         from dev_account import session_active
         from pubmed.discovery import recheck_pubmed
+        from pubmed.query_identity import exact_query
         from pubmed.research_registries import recheck_clinvar, recheck_clinvar_version, recheck_trials
         lookups = {"pubmed": recheck_pubmed, "clinvar": recheck_clinvar, "clinicaltrials": recheck_trials}
         if not discovery_enabled():
@@ -1573,7 +1580,9 @@ def install_knowledge(app, ctx):
                 ctx.audit(c, user, "pubmed_exact_notice_check" if lookup_override else "clinvar_exact_version_check" if versioned else provider + "_exact_metadata_check", "evidence_source", source_id)
             try:
                 return receipts.issue(result, provider, topic, receipt_scope(request, user), 1,
-                                      observation_binding=(source_id, body.version_sha256))
+                                      observation_binding=(source_id, body.version_sha256),
+                                      expected_query=exact_query(provider, identifier, version=versioned,
+                                                                 notices=lookup_override is not None))
             except (ValueError, TypeError, OverflowError, RecursionError):
                 raise HTTPException(503, "Exact metadata provenance unavailable; no source state changed.") from None
         finally:

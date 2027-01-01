@@ -301,7 +301,14 @@
     if (source.discovery_provenance) {
       holder.appendChild(element('p', provenanceText(source.discovery_provenance), 'meta'));
       holder.appendChild(element('pre', JSON.stringify(source.discovery_provenance.record, null, 2)));
-      holder.appendChild(element('p', 'Fixed discovery query: '+source.discovery_provenance.query));
+      const origin=source.discovery_provenance.discovery_origin;
+      if(origin){
+        holder.appendChild(element('p','Initial fixed discovery query: '+origin.snapshot.query));
+        holder.appendChild(element('p','Initial discovery retrieved '+origin.snapshot.retrieved_at+' · snapshot SHA-256 '+origin.snapshot_sha256,'meta'));
+        holder.appendChild(element('p','Version-confirmation query: '+source.discovery_provenance.query));
+      }else{
+        holder.appendChild(element('p','Recorded metadata query: '+source.discovery_provenance.query));
+      }
       if (source.metadata_monitor) holder.appendChild(element('p',monitorText(source.metadata_monitor),'meta'));
       const history=await api(`/knowledge/sources/${id}/observations`);
       if (sourceGeneration !== expected || generation !== session) return;

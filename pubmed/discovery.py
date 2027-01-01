@@ -9,6 +9,7 @@ from pubmed.linked_notices import linked_notices
 from pubmed.specialty_catalog import SPECIALTIES
 from pubmed.research_registries import fingerprint, envelope
 from pubmed.provenance import candidate_url, publication_type_concerns
+from pubmed.query_identity import pubmed_query, exact_query
 
 NOTICE = ("PubMed bibliographic metadata only; no full text, source reuse permission, clinical "
           "claim verification or clinical recommendation. Review original publications before "
@@ -34,8 +35,7 @@ async def discover(specialty, limit=10):
         raise ValueError("Select an approved specialty and a limit of 1–20.")
     label, terms = SPECIALTIES[specialty]
     # Each term is fixed by source control; no free-form or patient text.
-    query = "(" + " OR ".join(f'"{term}"[Title/Abstract]' for term in terms.split(" OR ")) + ")"
-    query += " AND (systematic review[Publication Type] OR guideline[Publication Type] OR clinical trial[Publication Type] OR review[Publication Type])"
+    query = pubmed_query(terms)
     ids = await esearch_pubmed(query, retmax=limit)
     response = await esummary_pubmed(ids)
     result = response.get("result", {})
@@ -89,7 +89,7 @@ async def recheck_pubmed(identifier, specialty):
         raise ValueError("summary_unavailable")
     record = publication_record(identifier, result.get(identifier))
     return envelope("pubmed", specialty, SPECIALTIES[specialty][0],
-                    "PubMed ESummary exact PMID " + identifier, [record], [], EXACT_NOTICE)
+                    exact_query("pubmed", identifier), [record], [], EXACT_NOTICE)
 
 
 async def recheck_pubmed_notices(identifier, specialty):
@@ -103,7 +103,7 @@ async def recheck_pubmed_notices(identifier, specialty):
         record = fingerprint({**{k:v for k,v in record.items() if k != "metadata_sha256"},
                               "linked_publication_notices_reported": links})
     return envelope("pubmed", specialty, SPECIALTIES[specialty][0],
-                    "PubMed exact PMID ESummary and EFetch citation relations " + identifier,
+                    exact_query("pubmed", identifier, notices=True),
                     [record], [], "Source-reported citation relationships only; inspect linked originals. "
                     "No reported relation does not establish absence of a notice, clearance or clinical currency. "
                     "Observation only; no article/abstract content retained or indexed.")

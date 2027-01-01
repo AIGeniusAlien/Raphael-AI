@@ -31,7 +31,7 @@ class RegistryExactAPITests(unittest.TestCase):
             topic="hbb";record=registries.clinvar_record("123",clinvar_item());connector="discover_clinvar"
         else:
             topic="gene_therapy";record=registries.trial_record(trial_item());connector="discover_trials"
-        data=registries.envelope(provider,topic,"Synthetic","fixed synthetic topic",[record],[],"Synthetic")
+        data=registries.envelope(provider,topic,"Synthetic",registries.CLINVAR_TOPICS[topic][1] if provider=="clinvar" else registries.TRIAL_TOPICS[topic][1],[record],[],"Synthetic")
         data["retrieved_at"]=at
         with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch.object(
                 registries,connector,new=AsyncMock(return_value=data)):
@@ -83,6 +83,20 @@ class RegistryExactAPITests(unittest.TestCase):
         replacement=self.initial("clinicaltrials",at="2026-02-01T00:00:00Z",content="Violet replacement.")
         self.assertEqual(self.observe(replacement,candidate).status_code,409)
         self.assertEqual(self.source(replacement)["status"],"approved")
+
+    def test_exact_trial_mislabeled_as_search_cannot_issue_observation(self):
+        source=self.initial("clinicaltrials")
+        data=registries.envelope("clinicaltrials","gene_therapy","Synthetic",
+            registries.TRIAL_TOPICS["gene_therapy"][1],[registries.trial_record(trial_item())],[],"Synthetic")
+        with self.clock(),patch.dict(os.environ,{"RAPHAEL_ENABLE_PUBLIC_DISCOVERY":"1"}),patch.object(
+                registries,"recheck_trials",new=AsyncMock(return_value=data)) as connector:
+            response=self.check(source)
+            connector.assert_awaited_once_with("NCT00000001","gene_therapy")
+            self.assertEqual(response.status_code,503,response.text)
+            self.assertNotIn("discovery_receipt",response.text)
+        self.assertEqual(self.history(source).json()["count"],0)
+        self.assertEqual(self.source(source)["status"],"approved")
+        self.assertEqual(len(self.hits()),1)
 
     def test_trial_changed_status_is_not_automatically_quarantined(self):
         source=self.initial("clinicaltrials")

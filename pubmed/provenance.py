@@ -69,7 +69,8 @@ class DiscoveryReceipts:
         self.entries = OrderedDict()
         self.lock = threading.Lock()
 
-    def issue(self, result, provider, topic, scope, limit, *, observation_binding=None):
+    def issue(self, result, provider, topic, scope, limit, *, expected_query,
+              observation_binding=None, origin_snapshot=None):
         # A direct source check is observation-only and additionally tied to
         # the exact stored evidence version, never usable for excerpt intake.
         if observation_binding is not None and (
@@ -84,6 +85,15 @@ class DiscoveryReceipts:
                 or not isinstance(result.get("records"), list) or len(result["records"]) > limit):
             raise ValueError("Unexpected discovery response.")
         query, retrieved = result.get("query"), result.get("retrieved_at")
+        # A provider adapter cannot relabel results from a different query or
+        # exact lookup mode as the requested fixed topic.
+        if not isinstance(expected_query, str) or query != expected_query:
+            raise ValueError("Discovery query does not match the requested lookup.")
+        if set(result) & {"observation_only", "receipt_ttl_seconds", "discovery_origin"}:
+            raise ValueError("Unexpected server-owned discovery fields.")
+        if origin_snapshot is not None and (provider != "clinvar" or observation_binding is not None
+                or len(result["records"]) != 1 or limit != 1):
+            raise ValueError("Invalid candidate enrichment origin.")
         if not isinstance(query, str) or not 0 < len(query) <= 4000 or not isinstance(retrieved, str) or len(retrieved) > 40:
             raise ValueError("Missing discovery provenance.")
         if datetime.fromisoformat(retrieved).utcoffset() is None:
@@ -107,9 +117,29 @@ class DiscoveryReceipts:
                     publication_safety_concern(metadata)):
                 raise ValueError("Concern metadata requires an observation-only receipt.")
             seen.add(identifier)
-            snapshot = canonical_json({"schema": "raphael-discovery-provenance-v1",
+            payload = {"schema": "raphael-discovery-provenance-v1",
                 "provider": provider, "topic": topic, "query": query, "retrieved_at": retrieved,
-                "record": record, "verification": "server_observed_metadata_only"})
+                "record": record, "verification": "server_observed_metadata_only"}
+            if origin_snapshot is not None:
+                from pubmed.monitoring import validated_metadata
+                previous_identity, _, prior_at = validated_metadata(origin_snapshot)
+                if (previous_identity != (provider, identifier, record["url"])
+                        or origin_snapshot.get("topic") != topic
+                        or datetime.fromisoformat(retrieved) < prior_at
+                        or not record.get("vcv_accession_version_reported")):
+                    raise ValueError("Enrichment does not match its discovery origin.")
+                # Keep the initial fixed discovery snapshot, not a recursive
+                # chain of re-enrichments or any bearer receipt.
+                origin = origin_snapshot.get("discovery_origin")
+                if origin is None:
+                    from pubmed.research_registries import CLINVAR_TOPICS
+                    if topic not in CLINVAR_TOPICS or origin_snapshot.get("query") != CLINVAR_TOPICS[topic][1]:
+                        raise ValueError("Enrichment requires the initial fixed discovery query.")
+                    origin = {"snapshot": origin_snapshot,
+                              "snapshot_sha256": sha256(canonical_json(origin_snapshot))}
+                payload["discovery_origin"] = origin
+                validated_metadata(payload)
+            snapshot = canonical_json(payload)
             if len(snapshot.encode("utf-8")) > 32768:
                 raise ValueError("Metadata snapshot too large.")
             prepared.append((record, snapshot))

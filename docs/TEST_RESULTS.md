@@ -148,3 +148,11 @@ Live service evidence is in LIVE_INTEGRATION_RESULT.json:all five required varia
 OpenAI:blocked before authentication because runtime LLM_API_KEY/LLM_BASE_URL/LLM_MODEL were absent. Qdrant:blocked before authentication because runtime QDRANT_URL/QDRANT_API_KEY were absent. No collection was created,recreated or populated;actual remote collection schema,point/document counts,retrieval and citations remain unverified. Default collection raphael_evidence_v1 and384-dimensional MiniLM configuration are code expectations only,not observed remote facts. No keys or raw provider exceptions were exposed.
 
 Working internal care workflow is not live hospital connectivity,global chart-consent replacement,clinical validation,native iOS distribution or a hosted preview. No merge/deployment,real patient records,external clinical messages or live billing. See CARE_JOURNEY.md,INFRASTRUCTURE_STATUS.md and MOBILE_ADR.md for exact operation and blockers.
+
+## 2027-01-01 reviewed structured-assessment dispatch candidate
+
+See [bounded dispatch and exact evidence lineage](JAN01_REVIEWED_ASSESSMENT_DISPATCH.md).
+Recovered PR #32 exact regression, scoped dependency audit, engineering
+watch, 32 native simulator cases and unsigned Release compile passed.
+Candidate requires fresh exact CI; no canonical acceptance promotion or
+clinical validation. Curated Qdrant eligibility remains a separate gap.

@@ -524,9 +524,23 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             ctx.audit(c, user, 'request_structured_assessment', 'ai_thread', identifier)
         if assessment_generator is None:
             raise HTTPException(503, 'Structured assessment service is not configured.')
-        result = assessment_generator(case_context=json.dumps({'reported_chart': chart, 'history': history})[:50000], question=body.content, mode='general', tenant=user['tenant'])
-        from rag.assessment_schema import Assessment
+        from dev_assessment_boundary import AssessmentBoundary
         from dev_account import session_active
+
+        def authorize(c):
+            if not session_active(c,request,user):
+                raise HTTPException(401,'Session revoked during assessment.')
+            current = thread_for(c,identifier,user)
+            if any(current[key] != record[key] for key in ('patient_id','intake_id')):
+                raise HTTPException(409,'Assessment conversation scope changed.')
+            if attachment_store.history_access(c,current,user):
+                raise HTTPException(409,'Attachment-derived context is supported only in the reviewed streaming workflow.')
+            try:verify_context(c,user['tenant'],[],history_rows,backend=boundary.backend)
+            except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Start a new conversation.') from None
+
+        boundary = AssessmentBoundary(engine,user['tenant'],authorize)
+        result = assessment_generator(case_context=json.dumps({'reported_chart': chart, 'history': history})[:50000], question=body.content, mode='general', tenant=user['tenant'], boundary=boundary)
+        from rag.assessment_schema import Assessment
         from pydantic import ValidationError
         try:
             result = Assessment.model_validate(result).model_dump()
@@ -537,12 +551,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             # A clinical draft cannot persist after account deactivation, logout,
             # chart/intake revocation or attachment lineage review changes while
             # the external assessment generator was running.
-            thread_for(c, identifier, user)
-            if not session_active(c,request,user):
-                raise HTTPException(401,'Session revoked before assessment persistence.')
-            attachment_store.history_access(c,record,user)
-            try:verify_context(c,user['tenant'],[],history_rows)
-            except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Assessment not persisted.') from None
+            boundary.verify_result(c,result['evidence_used'])
             # A generated differential is never promoted to the 'complete' conversational
             # context consumed by future AI generations. It is a separately
             # reviewable provisional artifact, not an adjudicated chart fact.

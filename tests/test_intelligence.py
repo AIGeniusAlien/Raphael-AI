@@ -32,6 +32,8 @@ class IntelligenceTests(unittest.TestCase):
             if self.assessment is None:
                 from fastapi import HTTPException
                 raise HTTPException(503, 'Test assessment service is not configured.')
+            kwargs['boundary'].select_backend('sqlite')
+            kwargs['boundary'].dispatch([])
             return self.assessment(**kwargs)
         install_intelligence(self.app,self.ctx,token_provider=lambda m,v:self.provider(m,v),assessment_generator=assess)
         self.client=TestClient(self.app);self.addCleanup(self.client.close);self.login()

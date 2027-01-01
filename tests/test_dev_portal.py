@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -34,7 +34,12 @@ class DevPortalTests(unittest.TestCase):
                                    ("beta", "outsider", "clinician")):
             create_dev_user(self.engine, tenant, name, self.password, role)
         self.app = FastAPI()
-        self.assessment = Mock(return_value={"confidence": "Synthetic test only", "ranked_differential": []})
+        self.assessment = Mock(return_value={"confidence": "Synthetic test only", "ranked_differential": [], "evidence_used": []})
+        def assess(**kwargs):
+            kwargs["boundary"].select_backend("sqlite")
+            kwargs["boundary"].dispatch([])
+            return self.assessment.return_value
+        self.assessment.side_effect = assess
         install_dev_portal(self.app, self.engine, assessment_generator=self.assessment)
         self.client = TestClient(self.app)
         self.addCleanup(self.client.close)
@@ -263,7 +268,7 @@ class DevPortalTests(unittest.TestCase):
         body = {"conversation_id": conv['id'], "question": "Synthetic question"}
         r = self.client.post(path, json=body)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assessment.assert_called_once_with(case_context="clinician: Synthetic context", question="Synthetic question", mode="general", tenant="alpha")
+        self.assessment.assert_called_once_with(case_context="clinician: Synthetic context", question="Synthetic question", mode="general", tenant="alpha", boundary=ANY)
         self.assertEqual(len(self.client.get(f"/api/dev/conversations/{conv['id']}/messages").json()), 1)
         self.assertEqual(self.client.get(f"/api/dev/patients/{p['id']}/notes").json(), [])
         self.login("patient")

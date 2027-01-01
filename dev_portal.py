@@ -612,7 +612,7 @@ def install_dev_portal(app, engine, assessment_generator=None):
             return save_note(c, patient_id, content, user)
 
     @router.post("/patients/{patient_id}/assessment")
-    def assessment(patient_id: int, body: AssessmentIn, user=Depends(clinician)):
+    def assessment(patient_id: int, body: AssessmentIn, request: Request, user=Depends(clinician)):
         with engine.begin() as c:
             patient_for(c, patient_id, user)
             conversation = conversation_for(c, body.conversation_id, user)
@@ -624,7 +624,22 @@ def install_dev_portal(app, engine, assessment_generator=None):
             _audit(c, user, "request_assessment", "conversation", body.conversation_id)
         if assessment_generator is None:
             raise HTTPException(503, "Development assessment service is not configured.")
-        return assessment_generator(case_context=context, question=body.question, mode="general", tenant=user["tenant"])
+        from dev_assessment_boundary import AssessmentBoundary
+        from dev_account import session_active
+
+        def authorize(c):
+            if not session_active(c,request,user):
+                raise HTTPException(401,"Session revoked during assessment.")
+            patient_for(c,patient_id,user)
+            if conversation_for(c,body.conversation_id,user)["patient_id"] != patient_id:
+                raise HTTPException(404,"Conversation not found.")
+
+        boundary = AssessmentBoundary(engine,user["tenant"],authorize)
+        result = assessment_generator(case_context=context, question=body.question, mode="general", tenant=user["tenant"], boundary=boundary)
+        with engine.connect() as c:
+            c.exec_driver_sql("BEGIN")
+            boundary.verify_result(c,result.get("evidence_used"))
+        return result
 
     @router.post("/notes/{note_id}/approve")
     def approve_note(note_id: int, user=Depends(clinician)):

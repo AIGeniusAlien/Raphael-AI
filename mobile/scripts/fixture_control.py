@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 from starlette.responses import JSONResponse
 
 
@@ -38,6 +39,18 @@ class FixtureControl:
                 value=json.loads(body)
                 if not isinstance(value,dict) or set(value)!={'operation'}:raise ValueError()
                 operation=value['operation']
+                if operation=='clipboard_probe_status':
+                    # Read only the fixed host acknowledgement. Never return
+                    # arbitrary file text, clipboard bytes, or tool diagnostics.
+                    try:
+                        fd=os.open(self.private/'clipboard-probe-status',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                        with os.fdopen(fd,'rb') as status_file:
+                            info=os.fstat(status_file.fileno())
+                            value=status_file.read(8) if stat.S_ISREG(info.st_mode) and info.st_size==6 else b''
+                        status=value.decode('ascii') if value in (b'passed',b'failed') else 'failed'
+                    except FileNotFoundError:status='pending'
+                    except OSError:status='failed'
+                    return await JSONResponse({'status':status,'scope':'disposable_synthetic_fixture'})(scope,receive,send)
                 if operation in ('healthy','unavailable','slow'):self.readiness=operation
                 elif operation=='expire_fixture_session':
                     with sqlite3.connect(self.private/'synthetic.db') as c:

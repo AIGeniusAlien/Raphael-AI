@@ -2,6 +2,7 @@ import XCTest
 import UIKit
 import Vision
 import CryptoKit
+import Darwin
 
 fileprivate let nativeFixturePassword = "__CI_SYNTHETIC_PASSWORD__"
 
@@ -517,8 +518,12 @@ final class RaphaelUITests: XCTestCase {
         try requireUI(app.staticTexts["native-export-summary"].waitForExistence(timeout:25),"Authorized export summary must appear.")
         let copyAction = try visibleExportAction(app,"native-export-copy")
         let review = XCTAttachment(screenshot:app.screenshot());review.name="Synthetic native export review before disclosure";review.lifetime = .keepAlways;add(review)
+        // Replace a potentially stale otherwise-valid prior test payload.
+        // No production clipboard behavior is modified by this fixture.
+        UIPasteboard.general.string="Synthetic clipboard verification sentinel"
         let beforeCopy=UIPasteboard.general.changeCount
         try tapHeader(copyAction)
+        let copyStarted=Int(Date().timeIntervalSince1970.rounded(.down))
         try tapHeader(app.buttons["native-export-confirm-copy"])
         let copyStatus=app.staticTexts["native-export-status"]
         let statusPredicate=NSPredicate(format:"label BEGINSWITH %@","Sensitive JSON copied locally")
@@ -529,7 +534,15 @@ final class RaphaelUITests: XCTestCase {
         // The authenticated macOS CI log observer immediately reads the actual
         // selected simulator pasteboard and verifies the synthetic JSON privately.
         // Do not log bytes or paste an export into the login username field.
-        print("RAPHAEL_NATIVE_COPY_READY_V1")
+        print("RAPHAEL_NATIVE_COPY_READY_V2 \(copyStarted)")
+        fflush(stdout)
+        // Yield without further UI transitions until the isolated host has
+        // completed its actual clipboard read. Only the fixed outcome is
+        // returned by the authenticated disposable CI control endpoint.
+        let probeHTTP=FixtureHTTPS();defer{probeHTTP.close()}
+        let verified=await probeHTTP.waitForClipboardProbe(token:fixtureControl)
+        XCTAssertTrue(verified,"Actual synthetic clipboard content verification must pass; no payload logged.")
+        // Proceed with real logout/cleanup even when the probe fails.
         app.buttons["Done"].tap()
         try requireUI(app.buttons["Sign out"].waitForExistence(timeout:15),"Patient web sign-out must remain available after copy.")
         app.buttons["Sign out"].tap()
@@ -619,8 +632,9 @@ private final class FixtureHTTPS {
     private let client:URLSession
     init() {let c=URLSessionConfiguration.ephemeral;c.httpCookieStorage=nil;c.httpShouldSetCookies=false;c.urlCache=nil;c.timeoutIntervalForRequest=15;c.timeoutIntervalForResource=20;client=URLSession(configuration:c,delegate:ContractRedirectPolicy(),delegateQueue:nil)}
     func close(){client.invalidateAndCancel()}
-    func call(_ path:String,cookie:HTTPCookie?=nil,body:[String:Any]?=nil,control:String?=nil,multipart:Data?=nil,boundary:String?=nil) async throws -> (Data,HTTPURLResponse) {
+    func call(_ path:String,cookie:HTTPCookie?=nil,body:[String:Any]?=nil,control:String?=nil,multipart:Data?=nil,boundary:String?=nil,timeout:TimeInterval?=nil) async throws -> (Data,HTTPURLResponse) {
         var request=URLRequest(url:origin.appendingPathComponent(path));request.setValue(origin.absoluteString,forHTTPHeaderField:"Origin")
+        if let timeout {request.timeoutInterval=timeout}
         if let cookie {for (k,v) in HTTPCookie.requestHeaderFields(with:[cookie]){request.setValue(v,forHTTPHeaderField:k)}}
         if let control {request.setValue(control,forHTTPHeaderField:"X-Raphael-CI-Control")}
         if let body {request.httpMethod="POST";request.setValue("application/json",forHTTPHeaderField:"Content-Type");request.httpBody=try JSONSerialization.data(withJSONObject:body)}
@@ -634,6 +648,27 @@ private final class FixtureHTTPS {
     }
     func logout(_ cookie:HTTPCookie) async throws -> Int {let (_,r)=try await call("api/dev/logout",cookie:cookie,body:[:]);return r.statusCode}
     func control(_ operation:String,token:String) async throws {let (_,r)=try await call("_ci/native-control",body:["operation":operation],control:token);XCTAssertEqual(r.statusCode,200)}
+    func waitForClipboardProbe(token:String) async -> Bool {
+        let deadline=ProcessInfo.processInfo.systemUptime+35
+        while !Task.isCancelled && ProcessInfo.processInfo.systemUptime<deadline {
+            let remaining=deadline-ProcessInfo.processInfo.systemUptime
+            guard remaining>0 else {return false}
+            do {
+                let (data,response)=try await call("_ci/native-control",body:["operation":"clipboard_probe_status"],control:token,timeout:min(3,remaining))
+                guard response.statusCode==200,
+                      let value=try JSONSerialization.jsonObject(with:data) as? [String:Any],
+                      (value["scope"] as? String) == "disposable_synthetic_fixture",
+                      let state=value["status"] as? String else {return false}
+                if state=="passed" {return ProcessInfo.processInfo.systemUptime<=deadline}
+                if state != "pending" {return false}
+            } catch {
+                // Local test-control availability is not evidence of success;
+                // retry only within the fixed bounded test window.
+            }
+            do {try await Task.sleep(nanoseconds:500_000_000)} catch {return false}
+        }
+        return false
+    }
     func upload(patient:Int,cookie:HTTPCookie) async throws -> Int {
         let boundary="RaphaelSyntheticBoundary"
         let text="--\(boundary)\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nSynthetic native document\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"visibility\"\r\n\r\nprivate\r\n--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"synthetic.txt\"\r\nContent-Type: text/plain\r\n\r\nSynthetic protected native document.\r\n--\(boundary)--\r\n"

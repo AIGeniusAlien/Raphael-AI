@@ -1,0 +1,20 @@
+# December 31, 2026 — native clipboard verification recovery candidate
+
+Scope: RC-004, synthetic native release-gate verification only. No application-level authorization, clipboard expiry, data delivery, share or logout behavior changes. Do not infer clinical or production readiness.
+
+## Recovered evidence
+
+Draft PR #21, exact remote commit `f8ac476299be5eab3e8a8a746d206ab5d167d8a1`, workflow [53064136496](https://github.com/AIGeniusAlien/Raphael-AI/actions/runs/53064136496): regression passed (601 Python, 105 Node, 13 Chromium, six mobile-source; nine isolated checks passed, three skipped), scoped dependency audit passed, engineering-watch passed. Native job 164315957712 failed. The development XCTest result recorded 28 cases with zero failures/skips and actual HTTPS export, successful copy UI status and pasteboard change count; the separate host clipboard observation failed roughly 12 seconds after copy-ready. Consumer-candidate profile did not run because the native gate correctly failed. Previous PR #20 passed all 29 native cases, including host observation. The exact host failure mechanism is unproven: timing is consistent with a previous 10-second simctl timeout, but raw command diagnostics were deliberately withheld. Do not treat UI copy success as payload verification.
+
+## Candidate implementation
+
+- Seed a synthetic test-only stale-copy sentinel immediately before confirmation. Emit and flush a fixed V2 marker with pre-confirm Unix time; require the existing UI status and actual change count first.
+- Drain and redact Xcode output concurrently while reading the exact selected simulator pasteboard. Bound retries to three attempts, eight seconds per attempt, 25 seconds overall and 50 seconds from copy start; accept only transport/empty-read retry classes. Nonempty invalid bytes, partial failed output, malformed/stale/duplicate marker, unavailable tool, or deadline failure remain terminal. Require timezone-bearing generated_at from the confirmed transfer window as well as the existing synthetic account/tenant/role/record and forbidden-field checks. Never output the payload or raw subprocess error.
+- Atomically write only a fixed passed/failed acknowledgement in the private CI fixture directory. The existing token-gated disposable fixture endpoint can read it without mutation; unknown or unsafe file content fails, absence is pending. It is not part of the deployed application. A stale acknowledgement prevents development verification startup.
+- XCTest waits for that fixed acknowledgement before proceeding to actual logout and share-cancel steps. Polling is bounded; failed/absent acknowledgement fails the test. Production local-only sixty-second expiry and existing native test count requirements remain unchanged.
+
+## Validation and limits
+
+Local focused native host-probe and fixture-control Python: 30/30 pass. Required frontend: 4/4; full tracked Node: 105/105. Mobile project source audit: pass (61 objects, three targets, four sources and 18 icons). Local Python discovery: 264 outcomes, 202 pass, 59 errors, two failures, one skip; the same missing SQLAlchemy, OpenAI, Qdrant and pydicom dependency classes and startup failures as the unmodified local baseline (257 outcomes, 195 pass, 59 errors, two failures, one skip). Local discovery also observes unrelated preserved working-tree changes, so exact-commit CI is the authoritative regression check. Linux has no Xcode/iOS SDK; no native build/test was performed locally. Fresh remote CI must verify both real simulator profiles and host clipboard read, not just source audits. Ledger and acceptance views remain at 1,169 requirements; source-derived audit remains incomplete and release/clinical validation false.
+
+No real patient data, external medical source calls, Claude activity, production deployment, protected merge or Apple purchase performed. Candidate has no canonical requirement status promotion. Next gate: inspect exact candidate native job, including fixed reason/attempt count if failed; preserve private cleanup and count enforcement. Then resume medical-brain reviewed-source/provenance work on the verified development lineage.

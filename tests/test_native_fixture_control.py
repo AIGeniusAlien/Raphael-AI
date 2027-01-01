@@ -53,6 +53,36 @@ class NativeFixtureControlTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT expires_at FROM dev_sessions WHERE user_id=2').fetchone()[0],'2099-01-01')
             self.assertTrue(c.execute('SELECT expires_at FROM dev_sessions WHERE user_id=1').fetchone()[0].startswith('2000'))
 
+    def test_clipboard_acknowledgement_is_fixed_read_only_and_token_bound(self):
+        status=self.private/'clipboard-probe-status'
+        self.assertEqual(self.control('clipboard_probe_status','wrong').status_code,404)
+        self.assertEqual(self.control('clipboard_probe_status').json(),
+                         {'status':'pending','scope':'disposable_synthetic_fixture'})
+        self.assertFalse(status.exists())
+        for state in ('passed','failed'):
+            status.write_text(state);status.chmod(0o600)
+            self.assertEqual(self.control('clipboard_probe_status').json(),
+                             {'status':state,'scope':'disposable_synthetic_fixture'})
+        # Neither arbitrary bytes nor caller-controlled state can be returned.
+        status.write_text(self.token)
+        result=self.control('clipboard_probe_status')
+        self.assertEqual(result.json()['status'],'failed')
+        self.assertNotIn(self.token,result.text)
+        result=self.client.post('/_ci/native-control',json={'operation':'clipboard_probe_status','status':'passed'},
+                                headers={'X-Raphael-CI-Control':self.token})
+        self.assertEqual(result.status_code,422)
+        self.assertEqual(status.read_text(),self.token)
+        self.assertEqual(self.client.get('/readyz').status_code,200)
+
+    def test_clipboard_acknowledgement_never_follows_symlink_or_reads_directory(self):
+        status=self.private/'clipboard-probe-status'
+        status.symlink_to(self.private/'control-token')
+        response=self.control('clipboard_probe_status')
+        self.assertEqual(response.json()['status'],'failed')
+        self.assertNotIn(self.token,response.text)
+        status.unlink();status.mkdir()
+        self.assertEqual(self.control('clipboard_probe_status').json()['status'],'failed')
+
     def test_actual_sensitive_response_is_registered_before_delivery(self):
         secret='A'*32;codes=[format(i,'020x') for i in range(10)]
         (self.private/'redactions.json').write_text(json.dumps([self.token]))

@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "base_remote_commit": "279db9dce8b210f16538e98a744215e279ff7208",
+  "base_local_commit": "3e82c725db17df7126bbc0b1f7ff1717b02ee2e9",
+  "canonical_requirements": 1169,
+  "canonical_states_unchanged": true,
+  "incremental_evidence": [
+    {
+      "requirements": [
+        "JOURNEY-156"
+      ],
+      "implementation": [
+        "dev_referrals.py",
+        "dev_runtime.py",
+        "main.py",
+        "static/referrals.html",
+        "static/referrals.js",
+        "static/referrals.css",
+        "static/portal.js"
+      ],
+      "api": [
+        "GET /api/dev/referrals/eligible-clinicians/{patient_id}",
+        "GET /api/dev/referrals",
+        "POST /api/dev/referrals",
+        "GET /api/dev/referrals/{identifier}",
+        "POST /api/dev/referrals/{identifier}/transition"
+      ],
+      "schema": [
+        "dev_referrals",
+        "dev_referral_events",
+        "dev_schema_versions"
+      ],
+      "security": [
+        "exact-session transaction recheck",
+        "tenant and active clinician scope",
+        "live chart authorization",
+        "participant role",
+        "expected version",
+        "idempotent request ID",
+        "audit",
+        "consumer candidate deny by default"
+      ],
+      "tests": [
+        "tests/test_referrals.py",
+        "tests/referrals_frontend.test.cjs",
+        "e2e/test_referrals_browser.py"
+      ],
+      "verification": "8/8 local API methods passed; 119/119 Node across repository; exact CI pending",
+      "clinical_validation_required": true,
+      "deployment": "not deployed",
+      "limitations": [
+        "internal synthetic only",
+        "no external referral transmission or real consultation scheduling",
+        "no automatic chart publication"
+      ]
+    },
+    {
+      "requirements": [
+        "MASTER-004",
+        "COMPLETE-003",
+        "JOURNEY-083",
+        "CORE-004"
+      ],
+      "implementation": [
+        "clinical_documentation.py",
+        "dev_intelligence.py",
+        "static/intelligence.js",
+        "static/intelligence.html"
+      ],
+      "api": [
+        "GET /api/dev/intelligence/documentation/formats",
+        "POST /api/dev/intelligence/sessions/{identifier}/notes",
+        "POST /api/dev/intelligence/sessions/{identifier}/approve",
+        "POST /api/dev/intelligence/sessions/{identifier}/publish"
+      ],
+      "schema": [
+        "dev_active_notes",
+        "dev_notes",
+        "dev_audit"
+      ],
+      "security": [
+        "exact session recheck",
+        "own session plus current chart authorization",
+        "version-bound approval",
+        "explicit publication",
+        "immutable approved content",
+        "source membership",
+        "queued frontend mutation"
+      ],
+      "tests": [
+        "tests/test_structured_documentation.py",
+        "tests/test_intelligence.py",
+        "e2e/test_intelligence_browser.py"
+      ],
+      "verification": "6/6 structured and 27/27 intelligence methods passed locally after backward-compatible format fix; exact CI pending",
+      "clinical_validation_required": true,
+      "deployment": "not deployed",
+      "limitations": [
+        "clinician-authored templates only",
+        "no inferred services",
+        "no external EHR or payer submission",
+        "no legal signature"
+      ]
+    }
+  ],
+  "release_gates": {
+    "engineering": "FAIL",
+    "hosted_synthetic_beta": "BLOCKED",
+    "testflight": "BLOCKED",
+    "clinical_evaluation": "BLOCKED",
+    "clinical_production": "FAIL"
+  },
+  "next_task": "Run dependency-equipped exact-source API, Chromium, regression and native CI; correct any failures, then continue unresolved ledger rows.",
+  "clinical_validation": false,
+  "production_data_used": false,
+  "local_regression": {
+    "focused_api": {
+      "passed": 41,
+      "failed": 0
+    },
+    "node": {
+      "passed": 119,
+      "failed": 0
+    },
+    "mobile_source": {
+      "passed": 6,
+      "failed": 0
+    },
+    "initial_full_python": {
+      "outcomes": 632,
+      "passed": 526,
+      "failures": 2,
+      "errors": 94,
+      "skipped": 10
+    },
+    "focused_browser_retry": {
+      "passed": 0,
+      "errors": 2,
+      "reason": "missing Chromium executable"
+    },
+    "notes": "Dependency recovery incomplete; current full CI not yet verified."
+  }
+}

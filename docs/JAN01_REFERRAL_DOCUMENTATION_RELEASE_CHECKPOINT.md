@@ -1,0 +1,39 @@
+# Synthetic referral and documentation release checkpoint — 2027-01-01
+
+## Reconciled base and scope
+
+- GitHub repository: AIGeniusAlien/Raphael-AI; default branch main. 41 open draft PRs observed, no closed PR returned. Latest observed draft PR #41, remote 279db9dce8b210f16538e98a744215e279ff7208, local 3e82c725db17df7126bbc0b1f7ff1717b02ee2e9, tree 869812f1363f27049095bb1f30f015ff6c198b70 (prior recorded exact match). Direct git remote access failed TLS verification; GitHub connector was available.
+- PR #40 historical exact verification (not this candidate): 779 Python, 114 Node, 13 Chromium, six mobile source, 32 simulator tests, scoped dependency audit and engineering watch. PR #41 run 53188582537 was in progress when inspected.
+- Existing locally uncommitted referral and documentation implementation was retained and reviewed, rather than discarded or rewritten. New changes enforce exact session revalidation within serialized audit/read/mutation transactions, and bind deferred publication to the exact reviewed version in the frontend. A reproducible existing-client regression was corrected: edits that omit a format now retain the saved format instead of interpreting the request-model SOAP default as an explicit change.
+- Canonical ledger 1,169 requirements (872 partial, 189 not implemented, 86 verified, 22 implemented-unverified); full founder-scope audit exits 2. No prior requirement removed or promoted on the strength of incomplete candidate verification.
+
+## Implemented bounded workflows
+
+* Referral worklist: actual persistent SQLite schema, directional lists, scoped eligible clinicians, idempotent creation, versioned acceptance/decline/cancellation/completion, append-only event API and audit. Only current authorized participants; creation does not grant chart access. Exact session is revalidated inside the same write-locked transaction, including audited reads. Patient chart grants still control participant access. No external delivery, automated specialist matching, real scheduling, patient publication, billing, or medical advice.
+* Documentation: seven transcript formats plus fourteen structured clinician-authored formats (eight additional). Missing fields are explicit; chart/segment source membership is checked. Explicit edits cannot misrepresent the source document format. Distinct private approval and subsequent explicit patient publication; immutable approved version; repeat/stale publication rejected. Existing explicit approve-and-publish contract retained. Note save, review and publication revalidate the exact session within the transaction. Frontend serializes publication and checks both session and rendered version before sending. No inference of performed services, external correspondence, legal signature, EHR export or autonomous medical action.
+* New routes and assets remain outside the restricted consumer candidate allowlist. No weakening of the release boundary.
+* Source and test paths are recorded in JAN01_REFERRAL_DOCUMENTATION_TRACE.json.
+
+## Verification at checkpoint
+
+Initial complete local isolated run: Python 632 outcomes, 526 passed, 94 errors, two failures, ten skips; frontend 119/119; Chromium 14 outcomes, 13 errors and one failure; mobile source 6/6; traceability, platform acceptance and mobile structure passed. Protected runtime and safety evaluation failed; native/live/advisory skipped. Missing pydicom/OpenAI/Qdrant caused widespread import/startup errors, and the local Chromium executable was absent. The initial environment was not dependency-equipped; these are failures, not release verification.
+
+Recovered SQLAlchemy, OpenAI, Qdrant client, pydicom, PyPDF, Stripe and other runtime imports. Local package versions still differ from the full pinned lock; SQLCipher install timed out. First focused retry: 40/41 passed, one compatibility regression on an omitted-format edit. Corrected the source contract without reducing the existing assertion and added preservation of the progress-note format. Final focused API regression: **41/41 passed**, including all eight referral API methods, six structured documentation methods and 27 intelligence methods. Node 119/119, mobile source 6/6, compilation, whitespace and both ledger checks passed. Browser retry reached application startup, but both tests could not launch Chromium: /usr/bin/chromium points to a missing binary. Current exact dependency-equipped CI remains required. No clinical, physical-device or deployed validation.
+
+## Gate decisions and next executable tasks
+
+1. Engineering release: **FAIL** (full current-source regression and scope completion not established). Re-run dependency-equipped CI and correct exact failures; continue all unfinished canonical rows.
+2. Hosted synthetic beta: **BLOCKED**. Render dashboard redirects to sign-in; no verified authorized host/service URL or private configuration. Blueprint has autoDeploy disabled and a paid persistent disk; no purchase or deployment made. Private host access, isolation review, cost approval if needed, secure bindings, actual HTTPS workflows and rollback evidence are required.
+3. TestFlight: **BLOCKED**. No authorized signing/provisioning and distribution verified; no physical iPhone acceptance. Run exact macOS CI, then native release signing/archive and approved distribution.
+4. Clinical evaluation: **BLOCKED**. No approved institutional study, authorized data, independent qualified review or validated intended use available. Synthetic evaluation may proceed after technical gates.
+5. Restricted clinical production: **FAIL**. No independent clinical validation, applicable regulatory determination/authorization or institutional/operational privacy/security approvals. No real PHI or external clinical communication.
+
+Next commands from repository root: `python -m unittest tests.test_referrals tests.test_structured_documentation tests.test_intelligence -v`; `node --test tests/*.test.cjs`; `python -m unittest e2e.test_referrals_browser e2e.test_intelligence_browser -v`; `python -m dev_verify --all --require-browser`. Inspect the actual exact-commit CI and retain original failure evidence. Then continue source-derived proprietary-free evidence intake/coverage, role-specific workflows, clinical validation and authorized hosted synthetic experience. No PHI allowed.
+
+## Regulatory readiness reference refresh (2027-01-01)
+
+- FDA January 2026 final [Clinical Decision Support Software guidance](https://www.fda.gov/regulatory-information/search-fda-guidance-documents/clinical-decision-support-software): adjudicate each intended use separately; clinician oversight alone does not establish non-device status. Imaging, patient-facing and time-critical recommendations require separate qualified regulatory assessment.
+- FDA [Quality and Compliance](https://www.fda.gov/medical-devices/device-advice-comprehensive-regulatory-assistance/quality-and-compliance-medical-devices): QMSR effective February 2, 2026 incorporates ISO 13485:2016. If applicable, assess design controls, risk management, software lifecycle, usability, change control and audit against current requirements; no certification claimed.
+- HHS [cloud computing and ePHI](https://www.hhs.gov/hipaa/for-professionals/faq/may-a-hipaa-covered-entity-or-business-associate-use-cloud-service-to-store-or-process-ephi/index.html) and [software vendor business associate status](https://www.hhs.gov/hipaa/for-professionals/faq/is-software-vendor-business-associate/index.html): determine actual data flows and roles, required BAAs and risk management before ePHI. Security tests and encryption are insufficient to establish compliance. State privacy and HITECH applicability still require qualified review.
+
+This is an engineering checkpoint, not a completion report, regulatory or clinical approval.

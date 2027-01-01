@@ -1,0 +1,6 @@
+#workspace > section, #referral-form, #detail, #worklist { min-width: 0; overflow-wrap: anywhere; }
+#referral-form select { width: 100%; max-width: 100%; font: inherit; padding: .65rem; border: 1px solid #647d88; border-radius: .5rem; color: inherit; background: white; }
+#referral-form select:focus-visible { outline: 3px solid #aa5c00; outline-offset: 3px; }
+#worklist article, #detail { border: 1px solid #cbd8df; border-radius: .7rem; padding: .8rem; margin: .6rem 0; background: white; }
+#detail p { white-space: pre-wrap; }
+#detail label textarea { font-weight: normal; margin-top: .5rem; }

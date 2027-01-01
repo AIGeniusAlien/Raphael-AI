@@ -863,6 +863,8 @@ if DEV_PORTAL:
     install_jobs(app,portal_context)
     from dev_procedures import install_procedures
     install_procedures(app,portal_context)
+    from dev_referrals import install_referrals
+    install_referrals(app,portal_context)
 
     @app.get("/api/dev/status")
     def portal_status(user=Depends(portal_context.user)):

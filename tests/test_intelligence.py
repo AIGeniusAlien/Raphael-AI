@@ -341,7 +341,7 @@ class IntelligenceTests(unittest.TestCase):
         self.client.post(path+'/approve',json={'expected_version':3}).raise_for_status()
         self.assertEqual(self.client.post(path+'/notes',json={'expected_version':3,'content':'Overwrite'}).status_code,409)
 
-        record=self.client.get(path).json();self.assertEqual(len(record['notes']),3);self.assertEqual(record['notes'][-1]['status'],'approved');self.assertEqual(record['notes'][-1]['approved_by'],record['owner_id']);self.assertTrue(self.client.get(path+'/audit').json())
+        record=self.client.get(path).json();self.assertEqual(len(record['notes']),3);self.assertEqual(record['notes'][-1]['format'],'progress');self.assertEqual(record['notes'][-1]['status'],'approved');self.assertEqual(record['notes'][-1]['approved_by'],record['owner_id']);self.assertTrue(self.client.get(path+'/audit').json())
         self.assertTrue(record['notes'][-1]['published_note_id'])
         self.login('patient')
         visible=self.client.get(f"/api/dev/patients/{self.patient['id']}/notes").json()

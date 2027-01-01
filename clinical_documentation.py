@@ -33,6 +33,15 @@ STRUCTURED_FORMATS = {
     'insurance_appeal': ('decision_reference', 'requested_service', 'clinical_rationale', 'requested_review'),
     'structured_form': ('purpose', 'reported_findings', 'requested_action'),
     'coding_review': ('documented_service', 'candidate_codes', 'supporting_documentation', 'verification_needed'),
+    'emergency_encounter': ('presenting_concern', 'reported_timeline', 'documented_vitals_and_findings', 'evaluation', 'disposition_and_follow_up'),
+    'procedure_note': ('procedure_performed', 'indication', 'consent_and_preparation', 'documented_findings', 'complications_and_follow_up'),
+    'operative_draft': ('procedure_performed', 'indication', 'operative_team', 'documented_anesthesia', 'documented_findings', 'documented_complications', 'postoperative_plan'),
+    'nursing_draft': ('reported_assessment', 'documented_observations', 'interventions_performed', 'handoff_and_escalation'),
+    'patient_instructions': ('reviewed_instructions', 'medication_instructions', 'return_precautions', 'follow_up'),
+    'billing_documentation': ('documented_service', 'service_date', 'supporting_documentation', 'candidate_billing_information', 'verification_needed'),
+    'medical_correspondence': ('intended_recipient', 'purpose', 'authorized_summary', 'requested_follow_up'),
+    'follow_up_documentation': ('reason_for_follow_up', 'reported_progress', 'reviewed_plan', 'pending_items', 'next_review'),
+
 }
 
 

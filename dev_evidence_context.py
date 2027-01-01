@@ -65,12 +65,41 @@ def verify_local_evidence(c, tenant, items, patient=False):
             raise EvidenceContextUnavailable()
 
 
+def verify_curated_context(current, history, *, patient=False, backend=None):
+    """Fresh read-only remote eligibility check before entering a SQLite transaction.
+
+    Never hold a local database lock during remote evidence I/O. The subsequent
+    local transaction still independently checks consent, membership and backend.
+    """
+    if backend!='qdrant':return
+    try:
+        items=list(current)
+        for row in history:
+            if row['role']=='assistant':
+                historical=json.loads(row['evidence'])
+                if not isinstance(historical,list) or not historical:raise EvidenceContextUnavailable()
+                items.extend(historical)
+        if items:
+            from curated_evidence import verify_current_evidence
+            verify_current_evidence(items,patient=patient)
+    except Exception:
+        raise EvidenceContextUnavailable() from None
+
+
+def _curated_markers(c, items):
+    if any(item.get('retrieval_method')!=CURATED or 'source_id' in item or
+           str(item.get('doc_id','')).startswith('local-source:') or
+           c.execute(text("SELECT 1 FROM dev_evidence_chunks WHERE chunk_id=:id"),
+                     {'id':item['chunk_id']}).scalar() for item in items):
+        raise EvidenceContextUnavailable()
+
+
 def verify_context(c, tenant, current, history, *, patient=False, backend=None):
     """Call in an explicit SQLite read transaction immediately before a boundary.
 
     Current local evidence must match its approved source. Past assistant turns
-    must have identifiable evidence snapshots; curated evidence remains on its
-    existing separate trust path. Reject backend switches rather than treating
+    must have identifiable evidence snapshots; curated evidence also requires
+    a separate fresh remote check outside this transaction. Reject backend switches rather than treating
     stale local history as curated evidence. No stored message is edited.
     """
     try:
@@ -78,7 +107,9 @@ def verify_context(c, tenant, current, history, *, patient=False, backend=None):
         if current:
             if backend == 'sqlite':
                 local.extend(current)
-            elif backend != 'qdrant':
+            elif backend == 'qdrant':
+                _curated_markers(c,current)
+            else:
                 raise EvidenceContextUnavailable()
         for row in history:
             if row['role'] != 'assistant':
@@ -95,10 +126,7 @@ def verify_context(c, tenant, current, history, *, patient=False, backend=None):
                 local.extend(items)
             elif methods == {CURATED} and backend != 'sqlite':
                 # A local source marker is not made curated by changing a method label.
-                if any('source_id' in item or str(item.get('doc_id','')).startswith('local-source:') or
-                       c.execute(text("SELECT 1 FROM dev_evidence_chunks WHERE chunk_id=:id"),
-                                 {'id':item['chunk_id']}).scalar() for item in items):
-                    raise EvidenceContextUnavailable()
+                _curated_markers(c,items)
             else:
                 raise EvidenceContextUnavailable()
         verify_local_evidence(c, tenant, local, patient)

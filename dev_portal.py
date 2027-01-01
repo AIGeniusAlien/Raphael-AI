@@ -636,6 +636,7 @@ def install_dev_portal(app, engine, assessment_generator=None):
 
         boundary = AssessmentBoundary(engine,user["tenant"],authorize)
         result = assessment_generator(case_context=context, question=body.question, mode="general", tenant=user["tenant"], boundary=boundary)
+        boundary.verify_external_result()
         with engine.connect() as c:
             c.exec_driver_sql("BEGIN")
             boundary.verify_result(c,result.get("evidence_used"))

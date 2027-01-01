@@ -7,12 +7,13 @@ import json
 
 from fastapi import HTTPException
 
-from dev_evidence_context import EvidenceContextUnavailable, verify_context
+from dev_evidence_context import EvidenceContextUnavailable, verify_context, verify_curated_context
 
 
 class AssessmentBoundary:
-    def __init__(self, engine, tenant, authorize):
+    def __init__(self, engine, tenant, authorize, history=()):
         self.engine, self.tenant, self.authorize = engine, tenant, authorize
+        self.history = history
         self.backend = None
         self._snapshot = None
 
@@ -43,7 +44,15 @@ class AssessmentBoundary:
             except EvidenceContextUnavailable:
                 raise HTTPException(409, "Reviewed assessment evidence is no longer eligible. Start a new assessment.") from None
 
+    def _remote(self):
+        try:
+            verify_curated_context(json.loads(self._snapshot) if self._snapshot else [],
+                                   self.history,backend=self.backend)
+        except EvidenceContextUnavailable:
+            raise HTTPException(409,"Reviewed assessment evidence is no longer eligible. Start a new assessment.") from None
+
     def before_retrieval(self):
+        self._remote()
         with self.engine.connect() as c:
             c.exec_driver_sql("BEGIN")
             self._check(c)
@@ -55,9 +64,14 @@ class AssessmentBoundary:
             self._snapshot = snapshot
         elif snapshot != self._snapshot:
             raise HTTPException(409, "Assessment evidence changed during generation.")
+        self._remote()
         with self.engine.connect() as c:
             c.exec_driver_sql("BEGIN")
             self._check(c)
+
+    def verify_external_result(self):
+        """Fresh external evidence check before the caller opens its final transaction."""
+        self._remote()
 
     def verify_result(self, c, items):
         """Verify within the caller's read or persistence transaction.

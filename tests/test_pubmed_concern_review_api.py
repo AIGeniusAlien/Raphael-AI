@@ -149,4 +149,6 @@ class ConcernReviewAPITests(unittest.TestCase):
             c.execute(text("UPDATE dev_evidence_observations SET snapshot_json='{}' WHERE id=:o"),{"o":observation["id"]})
         self.assertEqual(self.review(source,observation).status_code,409)
         self.assertEqual(self.client.get(f"{ROOT}/sources/{source['id']}").status_code,409)
-        self.assertEqual(self.hits(),[])
+        # A confirmed hold with damaged history is an integrity incident,
+        # not an empty successful search.
+        self.assertEqual(self.client.post(ROOT+"/search",json={"query":"violet"}).status_code,409)

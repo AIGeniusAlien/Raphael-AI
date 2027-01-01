@@ -133,7 +133,7 @@ MAX_COVERAGE_TEMPLATES = 500
 def checked_source(c, tenant, identifier, expected_hash, cache=None):
     from dev_knowledge import (_source, _check_all_chunks, _provenance, _monitor_state,
                                _pubmed_concerns, _clinvar_version_requirement, _trial_quarantine_requirement,
-                               _check_review_receipt)
+                               _check_review_receipt, _check_quarantine_receipts)
     from pubmed.topic_scope import snapshot_scope
     key = (tenant, identifier, expected_hash)
     if cache is not None and key in cache:
@@ -149,6 +149,7 @@ def checked_source(c, tenant, identifier, expected_hash, cache=None):
             snapshot_scope(provenance, source["url"])
         active = source["status"] == "approved"
         if active:
+            _check_quarantine_receipts(c, tenant)
             _check_review_receipt(c, source)
             if not source["reviewed_by"] or not source["reviewed_at"]:
                 raise ValueError("Missing source review.")

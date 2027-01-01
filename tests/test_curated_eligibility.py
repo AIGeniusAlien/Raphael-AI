@@ -8,6 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qm
+from sqlalchemy import text
 
 import curated_evidence as ce
 from dev_patient_ai import public_evidence
@@ -90,6 +91,11 @@ class CuratedIntegrityTests(LocalCurated,unittest.TestCase):
                 self.update(point.id,**{key:original[key] for key in changes})
         self.assertTrue(ce.search('violet calibrator'))
 
+    def test_unknown_payload_field_is_not_exposed(self):
+        point=self.points()[0]
+        self.update(point.id,unexpected_private='Synthetic unreviewed payload field')
+        self.assert_blocked()
+
     def test_current_snapshot_and_patient_projection_require_exact_payload(self):
         self.encoder_mock.reset_mock()
         ce.verify_current_evidence(self.hits)
@@ -100,6 +106,7 @@ class CuratedIntegrityTests(LocalCurated,unittest.TestCase):
                             ('license_url','https://example.org/forged')]:
             with self.subTest(field=field),self.assertRaises(ValueError):
                 ce.verify_current_evidence([dict(public[0],**{field:value})],patient=True)
+        with self.assertRaises(ValueError):ce.verify_current_evidence([dict(public[0],unexpected_private='Synthetic')],patient=True)
         self.withdraw()
         with self.assertRaises(ValueError):ce.verify_current_evidence(self.hits)
         with self.assertRaises(ValueError):ce.verify_current_evidence(public,patient=True)
@@ -149,6 +156,23 @@ class CuratedRoleTests(LocalCurated,unittest.TestCase):
             self.assertIn('event: complete',response.text)
             self.assertEqual(self.client.get(path).json()['messages'][-1]['status'],'complete')
         self.assertEqual([role for role,_ in self.calls],['clinician','patient'])
+
+    def test_remote_checks_do_not_hold_local_write_lock(self):
+        original=ce.verify_current_evidence
+        checks=[]
+        def verify(items,**kwargs):
+            # A separate SQLite connection can acquire an immediate transaction
+            # at every remote check; even completion holds no writer lock yet.
+            with self.engine.begin() as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                connection.execute(text("SELECT 1"))
+            checks.append(kwargs.get('patient'))
+            return original(items,**kwargs)
+        with patch.object(ce,'verify_current_evidence',side_effect=verify),patch.dict(os.environ,{'RAPHAEL_VERIFY_CLAIMS':'1'}),patch('rag.claim_support.screen_claims',return_value={'status':'passed'}):
+            for role,path in self.paths():
+                self.login(role)
+                self.assertIn('event: complete',self.ask(path).text)
+        self.assertEqual(checks,[False,False,False,True,True,True])
 
     def test_clinician_revoked_after_retrieval_blocks_provider(self):
         original=ce.search

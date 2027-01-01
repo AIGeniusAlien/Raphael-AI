@@ -17,7 +17,8 @@ whole-document hash, version hash and deterministic chunk/point identity
 checks. Withdrawn/retracted flags veto current versions; duplicate,
 partial or mixed active versions fail closed. Search cannot expose a
 hit whose full payload/point ID differs from its checked inventory.
-Coverage and direct current citation resolution use the same gate;
+An unexpected active payload field is rejected, not exposed. Coverage and
+direct current citation resolution use the same exact schema gate;
 historical stored records remain unchanged. Search preflight does not
 embed the query when eligibility is broken.
 
@@ -36,7 +37,8 @@ legacy vector path. Legacy non-portal APIs are unchanged.
 Tests use actual local Qdrant files, real SQLite role routes and
 synthetic vectors/HTML only. Fault injections cover missing, mixed,
 corrupt, withdrawn and substituted chunks, exact patient projection,
-provider/critic/claim dispatch, stale historical evidence and final
+provider/critic/claim dispatch, an independent SQLite writer during remote
+checks, stale historical evidence and final
 persistence. Existing mocked protocol tests still explicitly mock
 eligibility. Fresh exact CI is required.
 

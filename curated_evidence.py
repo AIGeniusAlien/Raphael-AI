@@ -42,6 +42,8 @@ POPULATION_TAG_VERSION='cdc-reviewed-scope-v1'
 MAX_INVENTORY_POINTS=10000
 RETRIEVAL_METHOD='qdrant_semantic_bm25_rrf'
 PUBLIC_PAYLOAD_FIELDS=('chunk_id','title','url','text','source_date','source_type','evidence_quality','license','license_url','attribution_notice','content_sha256')
+RETRIEVAL_ANNOTATIONS={'patient_population','population_applicability','score','score_kind','retrieval_method','retrieval_ranks','retrieval_candidate_limit','freshness_status','citation_path'}
+ACTIVE_PAYLOAD_FIELDS=set(PUBLIC_PAYLOAD_FIELDS)|{'population','specialty','population_scope_note','population_tag_version','source_html_sha256','retrieved_at','license_policy_sha256','org','jurisdiction','evidence_strength','tier','doc_id','source_version','ordinal','corpus','is_current','ingestion_state','embedding_model','embedding_dimensions'}
 
 
 def source_population(url):
@@ -209,7 +211,7 @@ def eligible_payloads(points):
         bodies=[]
         for ordinal,point in enumerate(records):
             p=point.payload
-            if p['ordinal']!=ordinal or {key:value for key,value in p.items() if key not in ('text','chunk_id','ordinal','retrieved_at','source_html_sha256')}!=shared:
+            if set(p)!=ACTIVE_PAYLOAD_FIELDS or p['ordinal']!=ordinal or {key:value for key,value in p.items() if key not in ('text','chunk_id','ordinal','retrieved_at','source_html_sha256')}!=shared:
                 raise ValueError('Catalog version or ordinal lineage is inconsistent.')
             body=p.get('text')
             if not isinstance(body,str) or not 1<=len(body)<=1100 or not _hex_digest(p.get('source_html_sha256')):
@@ -239,8 +241,9 @@ def verify_current_evidence(items, *, patient=False):
                 raise ValueError('Curated evidence identity requires review.')
             payload=active.get(item.get('chunk_id'))
             if payload is None:raise ValueError('Curated excerpt is no longer current.')
-            keys=PUBLIC_PAYLOAD_FIELDS if patient else payload.keys()
-            if any(key not in item or item[key]!=payload[key] for key in keys):
+            keys=set(PUBLIC_PAYLOAD_FIELDS) if patient else set(payload)
+            allowed=keys|({'score','score_kind','retrieval_method','freshness_status'} if patient else RETRIEVAL_ANNOTATIONS)
+            if set(item)-allowed or any(key not in item or item[key]!=payload[key] for key in keys):
                 raise ValueError('Curated excerpt or provenance changed.')
     finally:c.close()
 
@@ -380,16 +383,14 @@ def coverage_status():
     """Read-only indexed coverage,not a claim of clinical-domain competence."""
     c=client()
     try:
-        vectors=c.get_collection(collection()).config.params.vectors
-        if not hasattr(vectors,'size') or vectors.size!=DIMENSIONS:raise ValueError('Incompatible evidence space;no changes made.')
         if c.count(collection(),exact=True).count>1000:raise ValueError('Coverage inventory exceeds this bounded development view.')
-        points=inventory(c)
+        points=_read_collection(c)
         active=list(eligible_payloads(points).values())
         sources=[]
         for url,(population,specialty,note) in CATALOG.items():
             rows=[p for p in active if p.get('url')==url]
             sources.append({'url':url,'population':population,'domain':specialty,'scope_note':note,'indexed_documents':len({p['doc_id'] for p in rows}),'indexed_vectors':len(rows),'source_dates':sorted({p.get('source_date','unknown') for p in rows}),'titles':sorted({p.get('title','Untitled') for p in rows})})
-        return {'read_only':True,'index_checked':True,'collection':collection(),'embedding_model':MODEL,'dimensions':vectors.size,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
+        return {'read_only':True,'index_checked':True,'collection':collection(),'embedding_model':MODEL,'dimensions':DIMENSIONS,'active_documents':len({p['doc_id'] for p in active}),'active_vectors':len(active),'sources':sources,'unrecognized_active_vectors':sum(p.get('url') not in CATALOG for p in active),'supported_use':'Inspect retrieved public-source excerpts for general education or provisional clinician review only. Counts do not establish sufficient evidence for any clinical question.','not_validated':['Individual diagnosis or treatment decisions','Comprehensive prescribing or drug interactions','Comprehensive specialty,pediatric or pregnancy guidance'],'freshness':'Indexed publication dates only;this inventory does not refetch pages or establish automated retraction surveillance.','clinical_validation':False}
     finally:c.close()
 
 

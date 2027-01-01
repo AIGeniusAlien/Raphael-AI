@@ -374,17 +374,20 @@ OUTPUT_KEYS = [
     "safety_notes",
 ]
 
-def llm_client() -> OpenAI:
+def llm_client(*, assessment=False) -> OpenAI:
     if not LLM_BASE_URL:
         raise HTTPException(500, "LLM_BASE_URL not configured.")
-    return OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY)
+    # No invisible SDK retries between assessment eligibility boundaries.
+    options = {"timeout": 30, "max_retries": 0} if assessment else {}
+    return OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, **options)
 
 def call_llm_json(system: str, user: str) -> dict:
-    resp = llm_client().chat.completions.create(
-        model=LLM_MODEL,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
-        temperature=0.2,
-    )
+    with llm_client(assessment=True) as client:
+        resp = client.chat.completions.create(
+            model=LLM_MODEL,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+            temperature=0.2,
+        )
     raw = resp.choices[0].message.content
     try:
         result = json.loads(raw)

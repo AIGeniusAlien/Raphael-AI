@@ -21,7 +21,9 @@ SQLite local evidence is checked against current review, version, chunk,
 provenance and index lineage in a fresh read snapshot. Final intelligence
 persistence uses the same immediate transaction as the eligibility check.
 The conversation endpoint does not send or approve the draft. No
-transaction remains open across model I/O.
+transaction remains open across model I/O. Assessment SDK requests have a
+30-second timeout and no automatic retries outside these boundaries.
+Historical evidence also must match the chosen backend.
 
 Prompt construction takes one bounded whole-excerpt prefix (including
 separator, item and metadata budgets) for source-count gate, citation
@@ -34,7 +36,8 @@ not an independent clinician or external Claude review.
 
 Synthetic real SQLite/role tests inject revocation between retrieval,
 draft, critic, revision, final check and persistence/return; verify
-session revocation, exact evidence and no unauthorized persistence;
+session revocation, history-only source revocation, exact evidence and no
+unauthorized persistence; real SDK mock-HTTP tests check no hidden retry;
 prompt budget tests cover omitted citation/source counting. Existing
 generator fixtures explicitly bind an empty test evidence list. Fresh
 exact CI required; local dependency limitations are reported separately.

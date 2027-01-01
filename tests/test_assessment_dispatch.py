@@ -1,4 +1,5 @@
 """Real reviewed SQLite retrieval and role routes, synthetic provider only."""
+import json
 import os
 import tempfile
 import unittest
@@ -182,4 +183,29 @@ class AssessmentDispatchTests(unittest.TestCase):
         self.after_generation = lambda result: result["evidence_used"][0].update(text="Forged synthetic excerpt")
         response = self.ask()
         self.assertEqual(response.status_code, 409, response.text)
+        self.assert_no_provisional()
+
+    def test_history_only_source_revocation_blocks_critic(self):
+        src = self.source(url="https://example.org/assessment-history",
+                          title="Amber history", content="Amber prior synthetic fixture.")
+        self.approve(src["id"])
+        historical = self.search("amber history")
+        self.assertEqual(len(historical), 1)
+        # A previously completed synthetic turn with independently stored
+        # reviewed evidence, deliberately absent from the new retrieval query.
+        with self.engine.begin() as c:
+            c.execute(text("INSERT INTO dev_ai_messages(thread_id,role,content,status,generation_id,created_at) "
+                           "VALUES (:thread,'assistant',:content,'complete','history-fixture','2024-01-01')"),
+                      {"thread": self.thread, "content": f"Synthetic [{historical[0]['chunk_id']}]"})
+            c.execute(text("INSERT INTO dev_ai_generation_evidence(generation_id,evidence) "
+                           "VALUES ('history-fixture',:evidence)"), {"evidence": json.dumps(historical)})
+
+        def revoke_prior(number):
+            if number == 1:
+                with self.engine.begin() as c:
+                    _withdraw_source(c, src["id"])
+        self.after_call = revoke_prior
+        response = self.ask()
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(len(self.calls), 1)
         self.assert_no_provisional()

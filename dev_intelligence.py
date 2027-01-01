@@ -535,7 +535,7 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                 raise HTTPException(409,'Assessment conversation scope changed.')
             if attachment_store.history_access(c,current,user):
                 raise HTTPException(409,'Attachment-derived context is supported only in the reviewed streaming workflow.')
-            try:verify_context(c,user['tenant'],[],history_rows)
+            try:verify_context(c,user['tenant'],[],history_rows,backend=boundary.backend)
             except EvidenceContextUnavailable:raise HTTPException(409,'Historical evidence is no longer eligible. Start a new conversation.') from None
 
         boundary = AssessmentBoundary(engine,user['tenant'],authorize)

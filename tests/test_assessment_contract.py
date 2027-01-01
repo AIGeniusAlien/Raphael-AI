@@ -82,3 +82,23 @@ class AssessmentContractTests(unittest.TestCase):
         provider.assert_not_called()
         self.assertEqual(result["evidence_used"], self.chunks[:2])
         self.assertIn("distinct sources", result["safety_notes"][0])
+
+    def test_sdk_does_not_retry_assessment_request_between_gates(self):
+        import httpx
+        from openai import OpenAI, InternalServerError
+        requests = []
+        def respond(request):
+            requests.append(request.url.path)
+            return httpx.Response(500, json={"error": {"message": "Synthetic failure"}})
+
+        def factory(**kwargs):
+            self.assertEqual(kwargs["max_retries"], 0)
+            self.assertEqual(kwargs["timeout"], 30)
+            return OpenAI(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(respond)))
+
+        with patch.object(main, "LLM_BASE_URL", "https://llm.invalid/v1"), \
+             patch.object(main, "LLM_API_KEY", "synthetic-only"), \
+             patch.object(main, "OpenAI", side_effect=factory):
+            with self.assertRaises(InternalServerError):
+                main.call_llm_json("Synthetic system", "Synthetic prompt")
+        self.assertEqual(requests, ["/v1/chat/completions"])

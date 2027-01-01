@@ -24,6 +24,7 @@ from sqlalchemy import text
 from database import execute_sqlite_script
 from dev_portal import _require_synthetic, COOKIE_NAME
 from pubmed.provenance import DiscoveryReceipts, sha256, publication_safety_concern
+from pubmed.excerpt_integrity import chunks as _chunks, version_digest, chunk_id as excerpt_chunk_id, verified_chunks, verify_chunk
 from pubmed.source_identity import pubmed_record_identity, clinvar_record_identity, clinicaltrial_record_identity
 from pubmed.monitoring import compare_observation, monitor_summary, validated_metadata
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
@@ -232,14 +233,18 @@ class SearchIn(BaseModel):
     discovery_scope: DiscoveryScopeIn | None = None
 
 
-def _chunks(content, size=1200, overlap=150):
-    normalized = re.sub(r"\s+", " ", content).strip()
-    chunks = []
-    for start in range(0, len(normalized), size - overlap):
-        chunks.append(normalized[start:start + size])
-        if start + size >= len(normalized):
-            break
-    return chunks
+def _checked_chunks(source):
+    try:
+        return verified_chunks(source)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored excerpt integrity requires review.") from None
+
+
+def _checked_chunk(source, expected, ordinal, body, identifier):
+    try:
+        verify_chunk(source, expected, ordinal, body, identifier)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored excerpt chunk integrity requires review.") from None
 
 
 def _provenance(row):
@@ -340,7 +345,7 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
     params["q"] = match
     with engine.connect() as c:
         rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
-                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,bm25(dev_evidence_fts) AS lexical_rank" +
+                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,dev_evidence_fts.body AS indexed_body,dev_evidence_fts.title AS indexed_title,bm25(dev_evidence_fts) AS lexical_rank" +
                               _OBSERVATION_COLUMNS + " FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
                               "JOIN dev_evidence_sources s ON s.id=ch.source_id "
                               "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" +
@@ -348,7 +353,13 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
                               + scope_sql + " ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
                          params).mappings().all()
     results = []
+    checked_sources = {}
     for row in rows:
+        if row["id"] not in checked_sources:
+            checked_sources[row["id"]] = _checked_chunks(row)
+        _checked_chunk(row, checked_sources[row["id"]], row["ordinal"], row["chunk_body"], row["chunk_id"])
+        if row["indexed_body"] != row["chunk_body"] or row["indexed_title"] != row["title"]:
+            raise HTTPException(409, "Stored excerpt index integrity requires review.")
         words = set(_tokens(row["title"] + " " + row["chunk_body"]))
         # Do not truncate document tokens when computing term coverage.
         words = set(re.findall(r"\b\w{2,64}\b", (row["title"] + " " + row["chunk_body"]).lower()))
@@ -998,10 +1009,9 @@ def install_knowledge(app, ctx):
                     raise HTTPException(409, "Discovery receipt expired, unavailable or mismatched; repeat discovery.") from None
             # Preserve legacy manual-source hashes. A linked version binds the
             # exact server-observed snapshot plus supplied excerpt and rights.
-            version_values = values if snapshot is None else {**values, "discovery_snapshot_sha256": sha256(snapshot)}
-            version_digest = hashlib.sha256(json.dumps(version_values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            version_hash = version_digest(values, sha256(snapshot) if snapshot is not None else None)
             existing = c.execute(text("SELECT id FROM dev_evidence_sources WHERE tenant=:t AND url=:u AND version_sha256=:h"),
-                                 {"t": user["tenant"], "u": body.url, "h": version_digest}).scalar()
+                                 {"t": user["tenant"], "u": body.url, "h": version_hash}).scalar()
             if existing is not None:
                 result = _source_json(_source(c, existing, user["tenant"]))
                 result["deduplicated"] = True
@@ -1013,13 +1023,13 @@ def install_knowledge(app, ctx):
                                  "evidence_strength,status,created_by,created_at) VALUES "
                                  "(:t,:url,:v,:title,:content,:h,:vh,:license_declaration,1,:tier,:source_type,:org,:jurisdiction,"
                                  ":source_date,:evidence_strength,'pending',:uid,:at)"),
-                            dict(values, t=user["tenant"], v=version, h=digest, vh=version_digest, uid=user["id"], at=_now()))
+                            dict(values, t=user["tenant"], v=version, h=digest, vh=version_hash, uid=user["id"], at=_now()))
             source_id = row.lastrowid
             if snapshot is not None:
                 c.execute(text("INSERT INTO dev_evidence_discovery(source_id,snapshot_json,snapshot_sha256) VALUES (:s,:j,:h)"),
                           {"s": source_id, "j": snapshot, "h": sha256(snapshot)})
             for ordinal, chunk in enumerate(_chunks(body.content)):
-                chunk_id = hashlib.sha256(f"{user['tenant']}|{body.url}|{version_digest}|{ordinal}|{chunk}".encode()).hexdigest()
+                chunk_id = excerpt_chunk_id(user["tenant"], body.url, version_hash, ordinal, chunk)
                 c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
                           {"id": chunk_id, "s": source_id, "o": ordinal, "b": chunk})
             ctx.audit(c, user, "intake_evidence_source", "evidence_source", source_id)
@@ -1089,6 +1099,13 @@ def install_knowledge(app, ctx):
                         raise ValueError("Older or conflicting registry metadata.")
                 except (ValueError, TypeError):
                     raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
+            expected = _checked_chunks(current)
+            stored = c.execute(text("SELECT ordinal,body,chunk_id FROM dev_evidence_chunks "
+                                    "WHERE source_id=:s ORDER BY ordinal"), {"s": source_id}).mappings().all()
+            if len(stored) != len(expected):
+                raise HTTPException(409, "Stored excerpt chunk count requires review.")
+            for chunk in stored:
+                _checked_chunk(current, expected, chunk["ordinal"], chunk["body"], chunk["chunk_id"])
             c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT ch.chunk_id FROM dev_evidence_chunks ch "
                            "JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.url=:u)"),
                       {"t": user["tenant"], "u": current["url"]})
@@ -1275,6 +1292,7 @@ def install_knowledge(app, ctx):
     @router.get("/citations/{chunk_id}")
     def citation(chunk_id: str, user=Depends(ctx.clinician)):
         with engine.begin() as c:
+            c.exec_driver_sql("BEGIN IMMEDIATE")
             row = c.execute(text("SELECT ch.*,s.url,s.title,s.version,s.content_sha256,s.version_sha256,s.reviewed_at,"
                                  "s.license_declaration,u.username AS reviewed_by,d.snapshot_json,d.snapshot_sha256" +
                                  _OBSERVATION_COLUMNS + " FROM dev_evidence_chunks ch "
@@ -1284,6 +1302,8 @@ def install_knowledge(app, ctx):
                             {"id": chunk_id, "t": user["tenant"]}).mappings().first()
             if not row:
                 raise HTTPException(404, "Approved citation not found.")
+            stored_source = _source(c, row["source_id"], user["tenant"])
+            _checked_chunk(stored_source, _checked_chunks(stored_source), row["ordinal"], row["body"], row["chunk_id"])
             ctx.audit(c, user, "resolve_evidence_citation", "evidence_source", row["source_id"])
             result = {key: value for key, value in row.items() if key not in {
                 "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",

@@ -13,7 +13,7 @@ class DiscoveryTopicScopeTests(unittest.TestCase):
         providers = inventory_template()
         topics = {provider["id"]: {topic["id"]: topic for topic in provider["topics"]} for provider in providers}
         self.assertEqual({key: len(value) for key, value in topics.items()},
-                         {"pubmed": 56, "clinvar": 4, "clinicaltrials": 4})
+                         {"pubmed": 56, "clinvar": 12, "clinicaltrials": 60})
         for provider, topic in (("pubmed", "genomic_medicine"), ("pubmed", "gene_therapy_research"),
                                 ("clinvar", "hbb"), ("clinicaltrials", "base_editing")):
             self.assertEqual(require_scope(provider, topic), (provider, topic))

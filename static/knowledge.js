@@ -7,6 +7,7 @@
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   let selectedReceipt = null;
   let packet = [], packetBusy = false;
+  let packetHistoryView = 0, packetDetailView = 0, packetHistoryBefore = null;
   let loadedSources = [];
   function clearBinding() {
     selectedReceipt = null;
@@ -59,7 +60,7 @@
         $('scope-topic').replaceChildren();$('scope-topic').disabled=true;$('scope-summary').textContent='';
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
-        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();$('source-form').reset();packet=[];packetBusy=false;$('packet-results').replaceChildren();$('packet-confirm').checked=false;renderPacket();updateDiscoveryControls();
+        $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();$('source-form').reset();packet=[];packetBusy=false;$('packet-results').replaceChildren();$('packet-confirm').checked=false;clearPacketHistory();renderPacket();updateDiscoveryControls();
       }
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed. Check the fields and source permissions.');
     }
@@ -430,7 +431,8 @@
     try {
       const response=await api('/knowledge/source-packets',{sources:packet,confirm_pending_only:true});
       if(generation!==expected)return;
-      if(response.auto_approved!==false||response.indexed!==false||!Array.isArray(response.results)||
+      if(!validPacketId(response.packet_id)||!validPacketHash(response.manifest_sha256)||
+          response.auto_approved!==false||response.indexed!==false||!Array.isArray(response.results)||
           response.results.length!==count||!Number.isInteger(response.created_pending)||!Number.isInteger(response.deduplicated)||
           response.created_pending+response.deduplicated!==count||
           response.results.some((item,i)=>item.item!==i+1||!Number.isInteger(item.id)||item.id<1||
@@ -439,6 +441,8 @@
           response.results.filter(item=>item.deduplicated).length!==response.deduplicated)
         throw new Error('Unexpected packet response. Refresh source versions before retrying; queue retained.');
       packet=[];$('packet-confirm').checked=false;renderPacket();$('packet-results').replaceChildren();
+      clearPacketHistory();
+      $('packet-results').append(element('p','Recorded intake packet #'+response.packet_id));
       for(const item of response.results){
         const row=element('article');row.append(element('h4',item.title),
           element('p','Version '+item.version+' · '+item.status+(item.deduplicated?' · identical existing version':' · pending individual review')));
@@ -450,6 +454,67 @@
       status(response.created_pending+' new pending versions saved; '+response.deduplicated+' identical existing versions unchanged. No automatic approval or indexing.');
     } finally {
       if(generation===expected){packetBusy=false;renderPacket();}
+    }
+  }
+  const validPacketId = value => Number.isSafeInteger(value)&&value>0;
+  const validPacketHash = value => typeof value==='string'&&/^[0-9a-f]{64}$/.test(value);
+  const validPacketSummary = item => item && validPacketId(item.packet_id)&&validPacketHash(item.manifest_sha256)&&
+    validPacketId(item.submitted_by_account_id)&&typeof item.created_at==='string'&&Number.isInteger(item.item_count)&&item.item_count>=1&&item.item_count<=12&&
+    Number.isInteger(item.created_pending)&&item.created_pending>=0&&Number.isInteger(item.deduplicated)&&item.deduplicated>=0&&
+    item.created_pending+item.deduplicated===item.item_count&&item.auto_approved===false&&item.indexed===false;
+  function clearPacketHistory() {
+    packetHistoryView++;packetDetailView++;packetHistoryBefore=null;
+    $('packet-history').replaceChildren();$('packet-history-detail').replaceChildren();
+    $('packet-history-older').disabled=true;
+  }
+  async function loadPacketHistory(before=null) {
+    const expected=generation, view=++packetHistoryView;
+    packetDetailView++;$('packet-history-detail').replaceChildren();$('packet-history').replaceChildren();
+    packetHistoryBefore=null;$('packet-history-older').disabled=true;
+    const data=await api('/knowledge/source-packets'+(before===null?'':'?before='+before));
+    if(generation!==expected||view!==packetHistoryView)return;
+    if(!Array.isArray(data.packets)||data.packets.length>20||!data.packets.every(validPacketSummary)||
+       data.packets.some((item,i)=> (i>0&&item.packet_id>=data.packets[i-1].packet_id)||(before!==null&&item.packet_id>=before))||
+       (data.next_before!==null&&(!validPacketId(data.next_before)||data.next_before!==data.packets.at(-1)?.packet_id)))
+      throw new Error('Unexpected intake history. No packet details displayed.');
+    if(!data.packets.length)$('packet-history').append(element('p','No recorded intake packets on this page.'));
+    for(const item of data.packets){
+      const row=element('article');
+      row.append(element('p','Packet #'+item.packet_id+' · '+item.created_at+' · '+item.item_count+' source versions'));
+      const open=element('button','Inspect packet #'+item.packet_id);open.type='button';
+      open.addEventListener('click',()=>action(()=>showPacketHistory(item)));
+      row.append(open);$('packet-history').append(row);
+    }
+    packetHistoryBefore=data.next_before;$('packet-history-older').disabled=packetHistoryBefore===null;
+  }
+  async function showPacketHistory(summary) {
+    const expected=generation, view=++packetDetailView;
+    $('packet-history-detail').replaceChildren();
+    const data=await api('/knowledge/source-packets/'+summary.packet_id);
+    if(generation!==expected||view!==packetDetailView)return;
+    const statuses=['pending','approved','revoked','superseded'];
+    if(!validPacketSummary(data)||data.packet_id!==summary.packet_id||data.manifest_sha256!==summary.manifest_sha256||
+       data.item_count!==summary.item_count||data.submitted_by_account_id!==summary.submitted_by_account_id||data.created_at!==summary.created_at||
+       data.created_pending!==summary.created_pending||data.deduplicated!==summary.deduplicated||!Array.isArray(data.items)||data.items.length!==data.item_count||
+       data.items.some((item,i)=>item.item!==i+1||!validPacketId(item.source_id)||!validPacketId(item.version)||
+         !validPacketHash(item.version_sha256)||(item.snapshot_sha256!==null&&!validPacketHash(item.snapshot_sha256))||
+         typeof item.title!=='string'||!statuses.includes(item.status_at_intake)||!statuses.includes(item.current_status)||
+         typeof item.deduplicated!=='boolean'||(!item.deduplicated&&item.status_at_intake!=='pending'))||
+       new Set(data.items.map(item=>item.source_id)).size!==data.item_count||
+       data.items.filter(item=>item.deduplicated).length!==data.deduplicated)
+      throw new Error('Unexpected or mismatched intake packet. No packet details displayed.');
+    const detail=$('packet-history-detail');
+    detail.append(element('h4','Packet #'+data.packet_id),element('p','Submitted by account #'+data.submitted_by_account_id+' · '+data.created_at),
+      element('p','Manifest SHA-256 '+data.manifest_sha256),
+      element('p','Historical intake only; current source status does not establish retrieval eligibility.'));
+    for(const item of data.items){
+      const row=element('article');row.append(element('h4',item.title),
+        element('p','Version '+item.version+' · at intake: '+item.status_at_intake+' · current status: '+item.current_status),
+        element('p',item.deduplicated?'Identical existing version at intake':'New version at intake'),
+        element('p',item.snapshot_sha256?'Discovery-linked snapshot SHA-256 '+item.snapshot_sha256:'Manual excerpt'));
+      const open=element('button','Open current source version');open.type='button';
+      open.addEventListener('click',()=>action(()=>showSource(item.source_id)));
+      row.append(open);detail.append(row);
     }
   }
   async function intake() {
@@ -725,6 +790,8 @@
     $('packet-confirm').addEventListener('change',renderPacket);
     $('packet-save').addEventListener('click',()=>action(savePacket));
     $('packet-clear').addEventListener('click',()=>{if(packetBusy)return;packet=[];$('packet-confirm').checked=false;renderPacket();});
+    $('packet-history-refresh').addEventListener('click',()=>action(()=>loadPacketHistory()));
+    $('packet-history-older').addEventListener('click',()=>{if(packetHistoryBefore!==null)action(()=>loadPacketHistory(packetHistoryBefore));});
     renderPacket();
     $('scope-provider').addEventListener('change',()=>{clearSearch();selectScopeProvider();});
     $('scope-topic').addEventListener('change',()=>{clearSearch();updateScopeSummary();});

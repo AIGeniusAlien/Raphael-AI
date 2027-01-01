@@ -93,6 +93,14 @@
         <button id="packet-save" type="button" disabled>Save pending intake packet</button>
         <button id="packet-clear" type="button" disabled>Clear intake packet</button>
         <div id="packet-results" aria-live="polite"></div>
+        <section aria-labelledby="packet-history-title">
+          <h4 id="packet-history-title">Recorded intake history</h4>
+          <p>Inspect historical packet membership and current source status. This does not establish eligibility for retrieval.</p>
+          <button id="packet-history-refresh" type="button">Load recent intake packets</button>
+          <button id="packet-history-older" type="button" disabled>Older packets</button>
+          <div id="packet-history" aria-live="polite"></div>
+          <div id="packet-history-detail" aria-live="polite"></div>
+        </section>
       </section>
     </section>
   </main>

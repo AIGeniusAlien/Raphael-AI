@@ -116,7 +116,8 @@ class TermsBrowserTests(unittest.TestCase):
                                 page.locator('#packet-save').click()
                             receipt=packet_response.value
                             self.assertEqual(receipt.status,200)
-                            results=receipt.json()['results']
+                            packet_record=receipt.json()
+                            results=packet_record['results']
                             self.assertEqual([(r['status'],r['deduplicated']) for r in results],[('pending',False),('pending',False)])
                             expect(page.locator('#packet-results')).to_contain_text('pending individual review')
                             expect(page.locator('#packet-count')).to_contain_text('No queued excerpts')
@@ -133,6 +134,18 @@ class TermsBrowserTests(unittest.TestCase):
                             approved_hits=context.request.post('/api/dev/knowledge/search',data={'query':'quartz'}).json()['results']
                             self.assertEqual({hit['source_id'] for hit in approved_hits},{results[0]['id']})
                             self.assertEqual(context.request.get('/api/dev/knowledge/sources/'+str(results[1]['id'])).json()['status'],'pending')
+                            # Reload and recover durable intake lineage, not the prior in-memory queue.
+                            packet_id=packet_record['packet_id']
+                            page.reload()
+                            expect(page.locator('#workspace')).to_be_visible()
+                            page.locator('#packet-history-refresh').click()
+                            page.get_by_role('button',name=f'Inspect packet #{packet_id}').click()
+                            expect(page.locator('#packet-history-detail')).to_contain_text('at intake: pending · current status: approved')
+                            expect(page.locator('#packet-history-detail')).to_contain_text('at intake: pending · current status: pending')
+                            expect(page.locator('#packet-history-detail')).to_contain_text(packet_record['manifest_sha256'])
+                            page.locator('#packet-history-detail button').first.click()
+                            expect(page.locator('#source-detail')).to_contain_text('Synthetic packet browser 1')
+
                             self.assertEqual(calls,[{'specialty':'gene_therapy','limit':10}])
                             self.assertEqual(len(context.request.get('/api/dev/knowledge/sources').json()),3)
                             self.assertTrue(page.evaluate('document.documentElement.scrollWidth <= innerWidth'))

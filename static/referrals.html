@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Raphael — Referral worklist</title><link rel="stylesheet" href="/static/portal.css"><link rel="stylesheet" href="/static/referrals.css">
+<script defer src="/static/referrals.js"></script></head>
+<body><header><h1>Referral worklist</h1><p class="notice">Synthetic development only. Referrals stay inside Raphael and do not grant chart access, send external messages, book consultations, or publish results to patient records.</p>
+<nav><a href="/">Portal</a><a href="/static/chart-access.html">Patient chart authorization</a></nav><p id="identity"></p></header>
+<p id="status" role="status" aria-live="polite"></p>
+<main id="workspace" hidden>
+<section><h2>Prepare an internal referral</h2>
+<form id="referral-form"><label for="patient">Authorized synthetic patient</label><select id="patient" required></select>
+<label for="recipient">Currently authorized receiving clinician</label><select id="recipient" required></select>
+<p class="hint">The patient must separately grant full-chart access to the receiving clinician before the clinician appears here.</p>
+<label for="specialty">Specialty or service</label><input id="specialty" maxlength="120" required>
+<label for="reason">Referral reason (synthetic only)</label><textarea id="reason" maxlength="4000" rows="5" required></textarea>
+<button id="submit-referral" type="submit">Create internal referral</button></form></section>
+<section><h2>Incoming and outgoing referrals</h2><button id="refresh" type="button">Refresh authorized worklist</button><button id="more" type="button" hidden>Load more</button>
+<div id="worklist"></div><section id="detail" aria-label="Selected referral"><h3>Referral detail</h3><p>Select a referral to view its authorized details.</p></section></section>
+</main></body></html>

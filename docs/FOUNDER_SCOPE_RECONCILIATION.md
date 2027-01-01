@@ -1,3 +1,5 @@
+> 2027-01-01 referral and documentation candidate (JOURNEY-156/083, MASTER-004, CORE-004, COMPLETE-003): [integrated synthetic referral worklist and version-bound optional publication](JAN01_REFERRAL_DOCUMENTATION_RELEASE_CHECKPOINT.md), [machine-readable increment](JAN01_REFERRAL_DOCUMENTATION_TRACE.json). Fresh dependency-equipped full CI required; no canonical state promotion or clinical validation.
+
 # Founder-scope acceptance checkpoint — 2026-12-31
 
 The full product is one shared, chat-first healthcare intelligence and workflow platform, not a generic chatbot or unrelated applications. Raphael prepares, organizes, analyzes, checks, drafts, and coordinates. Qualified humans retain consequential clinical responsibility. Existing logo and design identity remain required.

@@ -126,13 +126,18 @@ class DocumentationField(Input):
 
 class NoteIn(Input):
     expected_version: int = Field(ge=0)
-    format: Literal['SOAP', 'progress', 'history_physical', 'consultation', 'discharge', 'referral', 'after_visit', 'care_plan', 'medical_necessity', 'prior_authorization', 'insurance_appeal', 'structured_form', 'coding_review'] = 'SOAP'
+    format: Literal['SOAP', 'progress', 'history_physical', 'consultation', 'discharge', 'referral', 'after_visit', 'care_plan', 'medical_necessity', 'prior_authorization', 'insurance_appeal', 'structured_form', 'coding_review', 'emergency_encounter', 'procedure_note', 'operative_draft', 'nursing_draft', 'patient_instructions', 'billing_documentation', 'medical_correspondence', 'follow_up_documentation'] = 'SOAP'
     fields: dict[str, DocumentationField] = Field(default_factory=dict, max_length=16)
     content: str | None = Field(default=None, min_length=1, max_length=50000)
 
 
 class Version(Input):
     expected_version: int = Field(gt=0)
+
+
+class Approval(Version):
+    # Preserve the existing explicit approve-and-publish API; allow private review.
+    publish_to_patient: StrictBool = True
 
 
 def openai_tokens(messages, model, usage_callback=None):
@@ -653,9 +658,12 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                 'automation': 'Clinician-authored preparation only; no clinical inference or external submission.'}
 
     @router.post('/sessions/{identifier}/notes')
-    def note(identifier: int, body: NoteIn, user=Depends(ctx.clinician)):
+    def note(identifier: int, body: NoteIn, request: Request, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             c.exec_driver_sql('BEGIN IMMEDIATE')
+            from dev_account import session_active
+            if not session_active(c, request, user):
+                raise HTTPException(401, 'Session revoked.')
             record = session_for(c, identifier, user)
             previous = c.execute(text('SELECT * FROM dev_active_notes WHERE session_id=:id ORDER BY version DESC LIMIT 1'), {'id': identifier}).mappings().first()
             version = previous['version'] if previous else 0
@@ -668,6 +676,15 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
             content = body.content
             if content is not None and body.fields:raise HTTPException(400,'Submit structured fields or an explicit edit, not both.')
             snapshot=previous['source_snapshot'] if previous else None
+            # Older clients omit format when editing rendered text. Preserve
+            # the saved format rather than applying the request model's SOAP
+            # default; still reject an explicitly supplied conflicting format.
+            document_format = body.format
+            if content is not None and previous:
+                if 'format' in body.model_fields_set and body.format != previous['format']:
+                    raise HTTPException(409, 'An explicit edit must keep the source document format.')
+                document_format = previous['format']
+            structured = False
             if content is None:
                 segments=[dict(row) for row in c.execute(text('SELECT id,content,origin,created_at FROM dev_transcript_segments WHERE session_id=:id ORDER BY id'),{'id':identifier}).mappings()]
                 from clinical_documentation import STRUCTURED_FORMATS
@@ -691,24 +708,49 @@ def install_intelligence(app, ctx, token_provider=None, assessment_generator=Non
                 snapshot=json.dumps(source)
             if len(content) > 50000:
                 raise HTTPException(413, 'Draft note is too long.')
-            c.execute(text("INSERT INTO dev_active_notes(session_id,version,content,format,origin,status,source_snapshot) VALUES (:id,:v,:c,:f,:o,'draft',:s)"), {'id': identifier, 'v': version + 1, 'c': content, 'f': body.format, 'o': 'clinician_edit' if body.content is not None else ('clinician_structured' if body.fields else 'transcript_template'),'s':snapshot})
+            c.execute(text("INSERT INTO dev_active_notes(session_id,version,content,format,origin,status,source_snapshot) VALUES (:id,:v,:c,:f,:o,'draft',:s)"), {'id': identifier, 'v': version + 1, 'c': content, 'f': document_format, 'o': 'clinician_edit' if body.content is not None else ('clinician_structured' if structured else 'transcript_template'),'s':snapshot})
             ctx.audit(c, user, 'version_note_draft', 'active_session', identifier)
         return {'version': version + 1, 'content': content, 'status': 'draft'}
 
+    def publish_note(c, record, current, user, at):
+        published = c.execute(text("INSERT INTO dev_notes(patient_id,author_id,content,status,created_at,approved_by,approved_at) VALUES (:p,:u,:v,'approved',:at,:u,:at)"), {'p': record['patient_id'], 'u': user['id'], 'v': current['content'], 'at': at}).lastrowid
+        c.execute(text("UPDATE dev_active_notes SET published_note_id=:p WHERE id=:id"), {'id': current['id'], 'p': published})
+        ctx.audit(c, user, 'publish_approved_encounter_note', 'note', published)
+        return published
+
     @router.post('/sessions/{identifier}/approve')
-    def approve(identifier: int, body: Version, user=Depends(ctx.clinician)):
+    def approve(identifier: int, body: Approval, request: Request, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             c.exec_driver_sql('BEGIN IMMEDIATE')
+            from dev_account import session_active
+            if not session_active(c, request, user):
+                raise HTTPException(401, 'Session revoked.')
             record = session_for(c, identifier, user)
             current = c.execute(text('SELECT * FROM dev_active_notes WHERE session_id=:id ORDER BY version DESC LIMIT 1'), {'id': identifier}).mappings().first()
             if not current or current['version'] != body.expected_version or current['status'] != 'draft':
                 raise HTTPException(409, 'Only the current draft can be approved.')
             at = now()
-            published = c.execute(text("INSERT INTO dev_notes(patient_id,author_id,content,status,created_at,approved_by,approved_at) VALUES (:p,:u,:v,'approved',:at,:u,:at)"), {'p': record['patient_id'], 'u': user['id'], 'v': current['content'], 'at': at}).lastrowid
-            c.execute(text("UPDATE dev_active_notes SET status='approved',approved_by=:u,approved_at=:at,published_note_id=:p WHERE id=:id"), {'u': user['id'], 'at': at, 'id': current['id'], 'p': published})
+            c.execute(text("UPDATE dev_active_notes SET status='approved',approved_by=:u,approved_at=:at WHERE id=:id"), {'u': user['id'], 'at': at, 'id': current['id']})
             ctx.audit(c, user, 'approve_active_note', 'active_session', identifier)
-            ctx.audit(c, user, 'publish_approved_encounter_note', 'note', published)
-        return {'status': 'approved', 'version': body.expected_version}
+            if body.publish_to_patient:
+                publish_note(c, record, current, user, at)
+        return {'status': 'approved', 'version': body.expected_version, 'published_to_patient': body.publish_to_patient}
+
+    @router.post('/sessions/{identifier}/publish')
+    def publish(identifier: int, body: Version, request: Request, user=Depends(ctx.clinician)):
+        with engine.begin() as c:
+            c.exec_driver_sql('BEGIN IMMEDIATE')
+            from dev_account import session_active
+            if not session_active(c, request, user):
+                raise HTTPException(401, 'Session revoked.')
+            record = session_for(c, identifier, user)
+            current = c.execute(text('SELECT * FROM dev_active_notes WHERE session_id=:id ORDER BY version DESC LIMIT 1'), {'id': identifier}).mappings().first()
+            if not current or current['version'] != body.expected_version or current['status'] != 'approved' or current['approved_by'] != user['id']:
+                raise HTTPException(409, 'Only your current approved document can be published.')
+            if current['published_note_id'] is not None:
+                raise HTTPException(409, 'This approved document is already published.')
+            publish_note(c, record, current, user, now())
+        return {'status': 'approved', 'version': body.expected_version, 'published_to_patient': True}
 
     @router.get('/sessions/{identifier}/audit')
     def audit(identifier: int, user=Depends(ctx.clinician)):

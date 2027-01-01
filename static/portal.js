@@ -45,6 +45,7 @@
     byId('patients').replaceChildren();
     byId('workspace').hidden = true;
     byId('role-landing').hidden = true;
+    byId('referrals-link').hidden = true;
     byId('intelligence-link').hidden = true;
     byId('patient-ai-link').hidden = true;
     byId('role-heading').textContent = '';
@@ -132,6 +133,7 @@
     byId('conversation-form').hidden = !clinician();
     byId('note-form').hidden = !clinician();
     byId('assessment-panel').hidden = !clinician();
+    byId('referrals-link').hidden = !clinician();
     byId('knowledge-link').hidden = !clinician();
     byId('jobs-link').hidden = !clinician();
     byId('procedures-link').hidden = !(clinician() || user.role === 'patient');

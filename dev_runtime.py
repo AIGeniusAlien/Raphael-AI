@@ -27,6 +27,7 @@ COMPONENTS = (
     ("procedures", "dev_procedures", "init_procedure_schema"),
     ("care", "dev_care", "init_care_schema"),
     ("scheduling", "dev_scheduling", "init_scheduling_schema"),
+    ("referrals", "dev_referrals", "init_referral_schema"),
     ("intelligence", "dev_intelligence", "init_intelligence_schema"),
     ("conversation_attachments", "conversation_attachments", "init_attachment_schema"),
     ("account", "dev_account", "init_account_schema"),

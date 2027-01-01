@@ -154,3 +154,109 @@ class DiscoveryInventoryAPITests(unittest.TestCase):
             "discovery_scope": {"provider": "clinicaltrials", "topic": "gene_therapy"}})
         self.assertEqual(response.status_code, 409)
         self.assertNotIn("results", response.json())
+
+    def assert_inventory_blocked(self):
+        for endpoint in ("/discovery/inventory", "/status"):
+            response = self.client.get(ROOT+endpoint)
+            self.assertEqual(response.status_code, 409, response.text)
+            for key in ("providers", "approved_chunks", "source_versions_by_status"):
+                self.assertNotIn(key, response.json())
+
+    def test_shared_aggregate_and_integrity_reject_missing_snapshot_without_relabeling(self):
+        manual = self.intake({"url": "https://example.org/synthetic"}, linked=False)
+        linked = self.intake(self.candidate("clinvar", "hbb", "123"))
+        self.approve(manual).raise_for_status()
+        self.approve(linked).raise_for_status()
+        inventory = self.inventory()
+        status = self.client.get(ROOT+"/status").json()
+        self.assertEqual(inventory["integrity_status"], "consistent")
+        self.assertEqual(status["integrity_status"], "consistent")
+        self.assertEqual(status["approved_chunks"], inventory["approved_chunks"])
+        self.assertEqual(status["source_versions_by_status"], {"approved": 2})
+        with self.engine.begin() as c:
+            c.execute(text("DELETE FROM dev_evidence_discovery WHERE source_id=:id"), {"id": linked["id"]})
+        self.assert_inventory_blocked()
+        self.login("outsider", "beta")
+        self.assertEqual(self.inventory()["approved_chunks"], 0)
+
+    def test_corrupt_manual_chunk_and_workspace_budget_withhold_entire_inventory(self):
+        source = self.intake({"url": "https://example.org/synthetic"}, linked=False)
+        self.approve(source).raise_for_status()
+        for limit in ("MAX_INVENTORY_VERSIONS", "MAX_INVENTORY_CHUNKS", "MAX_INVENTORY_BYTES"):
+            with patch("dev_knowledge."+limit, 0):
+                self.assert_inventory_blocked()
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_chunks SET body='altered synthetic text' WHERE source_id=:id"), {"id": source["id"]})
+        self.assert_inventory_blocked()
+        self.assertEqual(self.source(source)["status"], "approved")
+
+    def test_index_missing_duplicate_changed_and_pending_membership(self):
+        source = self.intake({"url": "https://example.org/synthetic"}, linked=False)
+        self.approve(source).raise_for_status()
+        pending = self.intake({"url": "https://example.org/pending"}, linked=False)
+        mutations = [
+            ("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)", source["id"]),
+            ("INSERT INTO dev_evidence_fts(chunk_id,title,body) SELECT ch.chunk_id,s.title,ch.body FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.id=:id", source["id"]),
+            ("UPDATE dev_evidence_fts SET title='altered' WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)", source["id"]),
+            ("INSERT INTO dev_evidence_fts(chunk_id,title,body) SELECT ch.chunk_id,s.title,ch.body FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.id=:id", pending["id"]),
+        ]
+        for sql, identifier in mutations:
+            with self.subTest(sql=sql):
+                with self.engine.begin() as c:
+                    c.execute(text(sql), {"id": identifier})
+                self.assert_inventory_blocked()
+                with self.engine.begin() as c:
+                    c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)"), {"id": pending["id"]})
+                self.approve(source).raise_for_status()
+                self.assertEqual(self.inventory()["approved_chunks"], 1)
+
+    def test_reactivated_trial_alias_cannot_report_as_approved(self):
+        alias = self.intake({"url": "https://www.clinicaltrials.gov/ct2/show/NCT00000001"}, linked=False)
+        self.approve(alias).raise_for_status()
+        source = self.intake(self.candidate("clinicaltrials", "gene_therapy", "NCT00000001"))
+        self.approve(source).raise_for_status()
+        changed = self.candidate("clinicaltrials", "gene_therapy", "NCT00000001",
+                                 at="2026-02-01T00:00:00Z", overall_status_reported="SYNTHETIC_CHANGED")
+        self.observe(source, changed).raise_for_status()
+        self.assertEqual(self.inventory()["approved_chunks"], 0)
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_sources SET status='approved' WHERE id=:id"), {"id": alias["id"]})
+            c.execute(text("INSERT INTO dev_evidence_fts(chunk_id,title,body) SELECT ch.chunk_id,s.title,ch.body FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.id=:id"), {"id": alias["id"]})
+        self.assert_inventory_blocked()
+
+    def test_observation_budget_and_corrupt_latest_snapshot(self):
+        source = self.intake(self.candidate("clinicaltrials", "gene_therapy", "NCT00000001"))
+        self.approve(source).raise_for_status()
+        next_record = self.candidate("clinicaltrials", "gene_therapy", "NCT00000001", at="2026-02-01T00:00:00Z")
+        self.observe(source, next_record).raise_for_status()
+        with patch("dev_knowledge.MAX_INVENTORY_OBSERVATIONS", 0):
+            self.assert_inventory_blocked()
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_observations SET snapshot_sha256=:hash WHERE source_id=:id"),
+                      {"hash": "0"*64, "id": source["id"]})
+        self.assert_inventory_blocked()
+
+    def test_source_body_and_review_tenant_are_checked(self):
+        source = self.intake({"url": "https://example.org/synthetic"}, linked=False)
+        self.approve(source).raise_for_status()
+        with self.engine.begin() as c:
+            reviewer = c.execute(text("SELECT reviewed_by FROM dev_evidence_sources WHERE id=:id"), {"id": source["id"]}).scalar()
+            c.execute(text("UPDATE dev_evidence_sources SET reviewed_by=(SELECT id FROM dev_users WHERE tenant='beta' AND username='outsider') WHERE id=:id"), {"id": source["id"]})
+        self.assert_inventory_blocked()
+        with self.engine.begin() as c:
+            c.execute(text("UPDATE dev_evidence_sources SET reviewed_by=:reviewer,body='altered synthetic excerpt' WHERE id=:id"),
+                      {"reviewer": reviewer, "id": source["id"]})
+        self.assert_inventory_blocked()
+        response = self.client.post(f"{ROOT}/sources/{source['id']}/revoke", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "revoked")
+
+    def test_final_session_recheck_withholds_result_and_audit(self):
+        for endpoint in ("/discovery/inventory", "/status"):
+            with patch("dev_account.session_active", side_effect=[True, False]) as valid:
+                response = self.client.get(ROOT+endpoint)
+            self.assertEqual(response.status_code, 401, response.text)
+            self.assertNotIn("approved_chunks", response.json())
+            self.assertEqual(valid.call_count, 2)
+        with self.engine.connect() as c:
+            self.assertEqual(c.execute(text("SELECT count(*) FROM dev_audit WHERE event='read_discovery_inventory'")).scalar(), 0)

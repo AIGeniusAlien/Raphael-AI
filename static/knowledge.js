@@ -57,7 +57,7 @@
         generation++;
         inventoryAvailable=false;scopeProviders=[];manualCounts=null;
         $('scope-provider').replaceChildren();$('scope-provider').disabled=true;
-        $('scope-topic').replaceChildren();$('scope-topic').disabled=true;$('scope-summary').textContent='';
+        $('scope-topic').replaceChildren();$('scope-topic').disabled=true;$('scope-summary').textContent='';$('coverage').textContent='';
         $('workspace').hidden = true;
         $('sources').replaceChildren(); $('results').replaceChildren();
         $('citation').replaceChildren(); $('source-detail').replaceChildren(); $('terms').replaceChildren(); $('term-source').replaceChildren(); $('term-coverage').textContent='';$('discovery-results').replaceChildren();$('discovery-specialty').replaceChildren();$('genomics-resources').replaceChildren();$('discovery-provider').replaceChildren();$('discovery-status').textContent='';discoveryEnabled=false;discoveryProviders=[];loadedSources=[];clearBinding();$('source-form').reset();packet=[];packetBusy=false;$('packet-results').replaceChildren();$('packet-confirm').checked=false;clearPacketHistory();renderPacket();updateDiscoveryControls();
@@ -114,6 +114,10 @@
     $('scope-topic').replaceChildren();
     if(!provider){
       $('scope-topic').appendChild(option('Choose a provider to scope search',''));
+      if(previous&&$('scope-provider').value){
+        $('scope-topic').appendChild(option('Previously selected topic unavailable',previous));
+        $('scope-topic').value=previous;
+      }
       $('scope-topic').disabled=true;
     }else{
       for(const topic of provider.topics)
@@ -126,48 +130,67 @@
     }
     updateScopeSummary();
   }
-  async function loadTopicInventory() {
-    const expected=generation, view=++inventoryView;
+  function invalidateTopicInventory() {
+    const oldProvider=$('scope-provider').value,oldTopic=$('scope-topic').value;
+    inventoryAvailable=false;scopeProviders=[];manualCounts=null;
+    $('coverage').textContent='Verified inventory unavailable; no counts reported.';
+    $('scope-provider').replaceChildren(option('All approved excerpts',''));
+    if(oldProvider){
+      $('scope-provider').appendChild(option('Previously selected provider unavailable',oldProvider));
+      $('scope-provider').value=oldProvider;
+      clearSearch();
+    }
+    $('scope-provider').disabled=false;
+    selectScopeProvider(oldTopic);
+  }
+  async function loadTopicInventory(expected,view) {
     try {
       const data=await api('/knowledge/discovery/inventory');
       if(generation!==expected||inventoryView!==view)return;
-      const validCounts=c=>!!c&&['approved','pending','revoked','superseded'].every(k=>Number.isInteger(c[k])&&c[k]>=0);
-      if(data.clinical_coverage!==false||data.external_connectors!=='not invoked'||!Array.isArray(data.providers)||!validCounts(data.manual_source_versions_by_status)||
-          data.providers.some(p=>!Array.isArray(p.topics)||p.topics.some(t=>!validCounts(t.source_versions_by_status)||
-            !Number.isInteger(t.approved_efetch_version_sources)||t.approved_efetch_version_sources<0||
+      const keys=['approved','pending','revoked','superseded'];
+      const nonnegative=n=>Number.isSafeInteger(n)&&n>=0;
+      const validCounts=c=>!!c&&keys.every(k=>nonnegative(c[k]));
+      if(data.integrity_status!=='consistent'||data.clinical_coverage!==false||data.external_connectors!=='not invoked'||
+          !Array.isArray(data.providers)||!validCounts(data.manual_source_versions_by_status)||
+          !validCounts(data.source_versions_by_status)||!nonnegative(data.approved_chunks)||
+          data.approved_chunks<data.source_versions_by_status.approved||
+          (!data.source_versions_by_status.approved&&data.approved_chunks!==0)||
+          new Set(data.providers.map(p=>p.id)).size!==data.providers.length||
+          data.providers.some(p=>!Array.isArray(p.topics)||new Set(p.topics.map(t=>t.id)).size!==p.topics.length||
+            p.topics.some(t=>!validCounts(t.source_versions_by_status)||
+            !nonnegative(t.approved_efetch_version_sources)||
             t.approved_efetch_version_sources>t.source_versions_by_status.approved)))
         throw new Error('Unexpected discovery inventory.');
+      const topics=data.providers.flatMap(p=>p.topics);
+      if(keys.some(k=>data.manual_source_versions_by_status[k]+topics.reduce((n,t)=>n+t.source_versions_by_status[k],0)!==data.source_versions_by_status[k]))
+        throw new Error('Inconsistent inventory totals.');
       const oldProvider=$('scope-provider').value, oldTopic=$('scope-topic').value;
       scopeProviders=data.providers;manualCounts=data.manual_source_versions_by_status;inventoryAvailable=true;
       $('scope-provider').replaceChildren(option('All approved excerpts',''));
       for(const provider of scopeProviders)$('scope-provider').appendChild(option(provider.label,provider.id));
       if(scopeProviders.some(p=>p.id===oldProvider))$('scope-provider').value=oldProvider;
       else if(oldProvider){
-        // A previously selected scope is not silently broadened when the
-        // catalog changes. Retain a blocked option until the user chooses.
+        // A previously selected scope is not silently broadened.
         $('scope-provider').appendChild(option('Previously selected provider unavailable',oldProvider));
         $('scope-provider').value=oldProvider;
       }
       $('scope-provider').disabled=false;selectScopeProvider(oldTopic);
+      $('coverage').textContent=`${data.approved_chunks} approved chunks. Source versions: ${JSON.stringify(data.source_versions_by_status)}. Locally checked inventory; no clinical coverage claim.`;
     }catch(error){
       if(generation!==expected||inventoryView!==view)return;
-      inventoryAvailable=false;
-      if($('scope-provider').value)clearSearch();
-      $('scope-provider').disabled=false;$('scope-topic').disabled=true;
-      updateScopeSummary();
+      invalidateTopicInventory();
     }
   }
-  async function coverage() {
-    const expected = generation;
-    const data = await api('/knowledge/status');
-    if (generation !== expected) return;
-    $('coverage').textContent = `${data.approved_chunks} approved chunks. Source versions: ${JSON.stringify(data.source_versions_by_status)}. ${data.coverage}`;
-    await loadTopicInventory();
-  }
   async function loadSources() {
-    const expected = generation;
-    const items = await api('/knowledge/sources');
-    if (generation !== expected) return;
+    const expected = generation, view=++inventoryView;
+    invalidateTopicInventory();
+    let items;
+    try {items=await api('/knowledge/sources');}
+    catch(error){
+      if(generation===expected&&inventoryView===view)await loadTopicInventory(expected,view);
+      throw error;
+    }
+    if (generation !== expected||inventoryView!==view) return;
     loadedSources=items;
     $('sources').replaceChildren();
     $('term-source').replaceChildren(element('option', 'Select an approved source'));
@@ -189,7 +212,8 @@
       row.appendChild(review);
       $('sources').appendChild(row);
     }
-    await coverage(); await loadTerms();
+    await loadTopicInventory(expected,view);
+    if(generation===expected&&inventoryView===view)await loadTerms();
   }
   const concernDispositions = {
     hold_supported:'Maintain hold based on reviewed metadata',

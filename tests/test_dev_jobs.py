@@ -88,6 +88,30 @@ class JobsTests(unittest.TestCase):
         outcome=self.worker('--max-jobs','3','--run-seconds','12');self.assertEqual(outcome.returncode,0,outcome.stdout+outcome.stderr)
         row=self.read(identifier).json();self.assertEqual(row['state'],'dead_letter');self.assertEqual(row['attempts'],3);self.assertEqual(row['last_error_code'],'worker_operation_failed');self.assertIsNone(row['result'])
         self.assertEqual([e['event'] for e in row['events']].count('retry_wait'),2)
+    def test_corrupt_index_inventory_job_withholds_result(self):
+        from dev_knowledge import install_knowledge
+        install_knowledge(self.app,self.ctx)
+        source=self.client.post('/api/dev/knowledge/sources',json={
+            'title':'Synthetic fixture','url':'https://example.org/inventory-test',
+            'content':'Violet synthetic calibration fixture.','org':'Synthetic test',
+            'license_declaration':'Test-owned synthetic fixture.','permission_attested':True})
+        self.assertEqual(source.status_code,200,source.text)
+        identifier=source.json()['id']
+        self.assertEqual(self.client.post(f'/api/dev/knowledge/sources/{identifier}/approve',json={}).status_code,200)
+        first=self.enqueue().json()['id']
+        self.assertEqual(self.worker().returncode,0)
+        healthy=self.read(first).json()
+        self.assertEqual(healthy['result']['approved_chunks'],1)
+        self.assertEqual(healthy['result']['integrity_status'],'consistent')
+        with self.engine.begin() as c:
+            c.execute(text("DELETE FROM dev_evidence_fts"))
+        second=self.enqueue(max_attempts=1).json()['id']
+        outcome=self.worker()
+        self.assertEqual(outcome.returncode,0,outcome.stdout+outcome.stderr)
+        row=self.read(second).json()
+        self.assertEqual(row['state'],'dead_letter')
+        self.assertEqual(row['last_error_code'],'evidence_inventory_integrity_required')
+        self.assertIsNone(row['result'])
     def test_owner_deactivation_and_session_revocation_block_changes(self):
         identifier=self.enqueue().json()['id'];job=claim(self.engine,'one')
         with self.engine.begin() as c:c.execute(text("UPDATE dev_users SET active=0 WHERE username='doctor' AND tenant='one'"))

@@ -245,12 +245,17 @@ class JobUnavailable(Exception):
 def execute_job(engine, job):
     """No dynamic handler names, URLs, commands, prompts or patient arguments."""
     if job['kind'] == 'evidence_inventory':
-        with engine.connect() as c:
+        from dev_knowledge import discovery_inventory, inventory_status
+        with engine.begin() as c:
+            c.exec_driver_sql('BEGIN IMMEDIATE')
             if not _owner_active(c, job): raise JobUnavailable('owner_authorization_changed')
-            sources = dict(c.execute(text('SELECT status,count(*) FROM dev_evidence_sources WHERE tenant=:t GROUP BY status'), {'t': job['tenant']}).all())
-            chunks = c.execute(text("SELECT count(*) FROM dev_evidence_chunks ch JOIN dev_evidence_sources s ON s.id=ch.source_id WHERE s.tenant=:t AND s.status='approved'"), {'t': job['tenant']}).scalar()
-        return {'source_versions_by_status': sources, 'approved_chunks': chunks,
-                'source_verification': 'clinician_attestation_only', 'clinical_validation': False}
+            try:
+                inventory = inventory_status(discovery_inventory(c, job['tenant']))
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                raise JobUnavailable('evidence_inventory_integrity_required') from None
+        return {**inventory, 'source_verification': 'clinician_attestation_only', 'clinical_validation': False}
     if job['kind'] == 'requirements_snapshot':
         try:
             raw = (Path(__file__).resolve().parent/'docs/ENGINEERING_LEDGER.json').read_bytes()
@@ -267,7 +272,7 @@ def execute_job(engine, job):
 def finish(engine, job, *, result=None, error_code=None, at=None):
     """Fencing prevents stale/cancelled workers from publishing results."""
     at = time.time() if at is None else at
-    if error_code is not None and error_code not in ('worker_operation_failed', 'requirements_catalog_unavailable', 'owner_authorization_changed', 'unsupported_job_kind'):
+    if error_code is not None and error_code not in ('worker_operation_failed', 'requirements_catalog_unavailable', 'owner_authorization_changed', 'unsupported_job_kind', 'evidence_inventory_integrity_required'):
         error_code = 'worker_operation_failed'
     encoded = json.dumps(result, sort_keys=True) if error_code is None else None
     if encoded is not None and len(encoded) > 16000: raise ValueError('Bounded result required.')

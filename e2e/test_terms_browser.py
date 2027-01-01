@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 import httpx
 from playwright.sync_api import expect,sync_playwright
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine,text
 from dev_portal import init_portal_schema,create_dev_user
 from dev_verify import isolated_environment
 
@@ -145,6 +145,37 @@ class TermsBrowserTests(unittest.TestCase):
                             expect(page.locator('#packet-history-detail')).to_contain_text(packet_record['manifest_sha256'])
                             page.locator('#packet-history-detail button').first.click()
                             expect(page.locator('#source-detail')).to_contain_text('Synthetic packet browser 1')
+
+                            # A damaged local fixture must not leave old approved counts or
+                            # silently broaden the explicitly selected scope.
+                            expect(page.locator('#coverage')).to_contain_text('1 approved chunks')
+                            page.locator('#scope-provider').select_option('clinicaltrials')
+                            page.locator('#scope-topic').select_option('gene_therapy')
+                            fixture_engine=create_engine(url)
+                            try:
+                                with fixture_engine.begin() as c:
+                                    c.execute(text("UPDATE dev_evidence_fts SET body='altered synthetic index text'"))
+                                with page.expect_response(lambda r:r.url==base+'/api/dev/knowledge/discovery/inventory') as damaged_inventory:
+                                    page.locator('#refresh').click()
+                                self.assertEqual(damaged_inventory.value.status,409)
+                                expect(page.locator('#coverage')).to_contain_text('no counts reported')
+                                expect(page.locator('#scope-summary')).to_contain_text('inventory unavailable')
+                                expect(page.locator('#scope-provider')).to_have_value('clinicaltrials')
+                                expect(page.locator('#scope-topic')).to_have_value('gene_therapy')
+                                expect(page.locator('#scope-topic')).to_be_disabled()
+                                page.locator('#query').fill('quartz')
+                                page.locator('#search-form button').click()
+                                expect(page.locator('#status')).to_contain_text('no unscoped fallback')
+                                # Restore only the ephemeral synthetic fixture's exact original index.
+                                with fixture_engine.begin() as c:
+                                    c.execute(text("UPDATE dev_evidence_fts SET body=(SELECT body FROM dev_evidence_chunks ch WHERE ch.chunk_id=dev_evidence_fts.chunk_id)"))
+                                with page.expect_response(lambda r:r.url==base+'/api/dev/knowledge/discovery/inventory') as restored_inventory:
+                                    page.locator('#refresh').click()
+                                self.assertEqual(restored_inventory.value.status,200)
+                                expect(page.locator('#coverage')).to_contain_text('1 approved chunks')
+                                expect(page.locator('#scope-topic')).to_have_value('gene_therapy')
+                                expect(page.locator('#scope-topic')).to_be_enabled()
+                            finally:fixture_engine.dispose()
 
                             self.assertEqual(calls,[{'specialty':'gene_therapy','limit':10}])
                             self.assertEqual(len(context.request.get('/api/dev/knowledge/sources').json()),3)

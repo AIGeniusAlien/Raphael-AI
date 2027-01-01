@@ -32,7 +32,7 @@ from pubmed.monitoring import compare_observation, monitor_summary, validated_me
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
 from pubmed.topic_scope import (require_scope, snapshot_scope, inventory_template, empty_counts,
                                 MAX_LINKED_VERSIONS, SQL_SCOPE_FILTER)
-from pubmed import review_receipts
+from pubmed import review_receipts, quarantine_receipts
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
 )
@@ -121,6 +121,7 @@ def init_knowledge_schema(engine):
         c.exec_driver_sql("BEGIN IMMEDIATE")
         execute_sqlite_script(c, SCHEMA)
         execute_sqlite_script(c, review_receipts.SCHEMA)
+        _init_quarantine_receipts(c)
         from medical_terms import init_terms
         init_terms(c)
         _reconcile_pubmed_alias_holds(c)
@@ -547,6 +548,7 @@ def _check_review_membership(c, tenant):
         review_receipts.reconcile(receipts, sources, anchors)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise HTTPException(409, REVIEW_RECEIPT_ERROR) from None
+    _check_quarantine_receipts(c, tenant)
 
 
 def _record_review_receipt(c, source, user, ctx):
@@ -577,6 +579,150 @@ def _close_review_receipt(c, source_id, state):
         return
     c.execute(text("UPDATE dev_evidence_review_receipts SET state=:s,state_sha256=:h WHERE source_id=:id"),
               {"s": state, "h": pin, "id": source_id})
+
+
+QUARANTINE_RECEIPT_ERROR = "Stored quarantine history requires integrity review; a missing hold is not clearance."
+
+
+_QUARANTINE_JOIN = (" FROM dev_evidence_observations o JOIN dev_evidence_sources s ON s.id=o.source_id "
+                    "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+                    "LEFT JOIN dev_users r ON r.id=o.recorded_by "
+                    "LEFT JOIN dev_users v ON v.id=s.reviewed_by "
+                    "WHERE s.tenant=:t AND o.outcome='metadata_changed_quarantined'")
+
+
+def _quarantine_rows(c, tenant, source_id=None):
+    params = {"t": tenant, "limit": quarantine_receipts.MAX_RECEIPTS + 1, "id": source_id}
+    where = _QUARANTINE_JOIN + (" AND o.source_id=:id" if source_id is not None else "")
+    count, size = c.execute(text(
+        "SELECT count(*),coalesce(sum(length(CAST(o.snapshot_json AS BLOB)) + "
+        "coalesce(length(CAST(d.snapshot_json AS BLOB)),0)),0)" + where), params).one()
+    if count > quarantine_receipts.MAX_RECEIPTS or size > quarantine_receipts.MAX_HISTORY_BYTES:
+        raise ValueError("Quarantine observation budget exceeded.")
+    return c.execute(text(
+        "SELECT o.*,s.tenant,s.url,s.status AS source_status,s.version_sha256 AS source_version_sha256,"
+        "s.reviewed_by,s.reviewed_at,d.snapshot_json AS original_snapshot_json,"
+        "d.snapshot_sha256 AS original_snapshot_sha256,r.tenant AS recorder_tenant,"
+        "v.tenant AS reviewer_tenant" + where + " LIMIT :limit"), params).mappings().all()
+
+
+def _quarantine_anchors(c, tenant, source_id=None):
+    return c.execute(text("SELECT id,tenant,actor_id,resource_id,created_at FROM dev_audit WHERE tenant=:t "
+                          "AND event=:e AND resource_type='evidence_source'"
+                          + (" AND resource_id=:id" if source_id is not None else "")
+                          + " LIMIT :limit"),
+                     {"t": tenant, "e": quarantine_receipts.EVENT, "id": source_id,
+                      "limit": quarantine_receipts.MAX_RECEIPTS + 1}).mappings().all()
+
+
+def _quarantine_pins(c, tenant):
+    return c.execute(text("SELECT source_id,tenant,CASE WHEN length(CAST(quarantine_json AS BLOB))<=:bytes "
+                          "THEN quarantine_json ELSE NULL END AS quarantine_json,quarantine_sha256 "
+                          "FROM dev_evidence_quarantine_receipts WHERE tenant=:t LIMIT :limit"),
+                     {"t": tenant, "bytes": quarantine_receipts.MAX_RECEIPT_BYTES,
+                      "limit": quarantine_receipts.MAX_RECEIPTS + 1}).mappings().all()
+
+
+def _quarantine_approval_pin(c, row):
+    approval = _receipt_row(c, row["source_id"])
+    if approval is None:
+        # Only legacy history can lack a review receipt. Do not turn a lost
+        # prior anchor into a harmless pre-upgrade state.
+        if _receipt_anchors(c, row["tenant"], row["source_id"]):
+            raise ValueError("Missing prior approval receipt.")
+        reviewed = c.execute(text("SELECT 1 FROM dev_audit WHERE tenant=:t AND resource_type='evidence_source' "
+                                  "AND resource_id=:id AND event='approve_evidence_source' AND actor_id=:a LIMIT 1"),
+                             {"t": row["tenant"], "id": row["source_id"], "a": row["reviewed_by"]}).scalar()
+        if not reviewed:
+            raise ValueError("Legacy quarantine has no recorded source approval.")
+        return None
+    payload = review_receipts.verify(approval)
+    anchors = _receipt_anchors(c, row["tenant"], row["source_id"])
+    if (approval["state"] != "revoked" or len(anchors) != 1
+            or anchors[0]["actor_id"] != row["reviewed_by"]
+            or any(payload[k] != row[k] for k in ("tenant", "url", "version_sha256", "reviewed_by", "reviewed_at"))
+            or payload["snapshot_sha256"] != row["original_snapshot_sha256"]):
+        raise ValueError("Quarantine original approval differs.")
+    return approval["approval_sha256"]
+
+
+def _insert_quarantine_receipt(c, payload):
+    raw, pin = quarantine_receipts.encode(payload)
+    c.execute(text("INSERT INTO dev_evidence_quarantine_receipts "
+                   "(source_id,tenant,quarantine_json,quarantine_sha256) VALUES(:i,:t,:j,:h)"),
+              {"i": payload["source_id"], "t": payload["tenant"], "j": raw, "h": pin})
+
+
+def _quarantine_receipt_events(c, tenant):
+    return c.execute(text("SELECT tenant,event,actor_id,resource_id FROM dev_audit WHERE tenant=:t "
+                          "AND resource_type=:r AND event IN (:new,:old) LIMIT :limit"),
+                     {"t": tenant, "r": quarantine_receipts.RESOURCE, "new": quarantine_receipts.RECEIPT_EVENT,
+                      "old": quarantine_receipts.LEGACY_EVENT, "limit": quarantine_receipts.MAX_RECEIPTS + 1}).mappings().all()
+
+
+def _record_quarantine_marker(c, payload):
+    legacy = payload["basis"] == "legacy_audit_reconciled"
+    c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+                   "VALUES(:t,:a,:e,:r,:id,:at)"),
+              {"t": payload["tenant"], "a": None if legacy else payload["recorded_by"],
+               "e": quarantine_receipts.LEGACY_EVENT if legacy else quarantine_receipts.RECEIPT_EVENT,
+               "r": quarantine_receipts.RESOURCE, "id": payload["observation_id"], "at": _now()})
+
+
+def _check_quarantine_receipts(c, tenant, *, legacy=False):
+    """Reconcile all recorded changed-metadata holds even when no candidate matches."""
+    try:
+        observations, anchors, pins, events = quarantine_receipts.reconcile(
+            _quarantine_rows(c, tenant), _quarantine_anchors(c, tenant),
+            _quarantine_pins(c, tenant), _quarantine_receipt_events(c, tenant), legacy=legacy)
+        for source_id, row in observations.items():
+            stored = None if legacy else quarantine_receipts.verify(pins[source_id])
+            expected = quarantine_receipts.payload(row, anchors[source_id],
+                "legacy_audit_reconciled" if legacy else stored["basis"], _quarantine_approval_pin(c, row))
+            # Validate the expected structure in both paths; migration is a
+            # record reconciliation, never a new clinician attestation.
+            quarantine_receipts.encode(expected)
+            if legacy:
+                _insert_quarantine_receipt(c, expected)
+                _record_quarantine_marker(c, expected)
+            else:
+                if expected != stored:
+                    raise ValueError("Quarantine history differs from recorded receipt.")
+                quarantine_receipts.verify_event(stored, events[stored["observation_id"]])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, QUARANTINE_RECEIPT_ERROR) from None
+
+
+def _init_quarantine_receipts(c):
+    existed = c.exec_driver_sql("SELECT 1 FROM sqlite_master WHERE type='table' "
+                               "AND name='dev_evidence_quarantine_receipts'").scalar()
+    execute_sqlite_script(c, quarantine_receipts.SCHEMA)
+    tenants = c.execute(text("SELECT tenant FROM dev_evidence_quarantine_receipts UNION "
+                             "SELECT tenant FROM dev_audit WHERE event=:e AND resource_type='evidence_source' UNION "
+                             "SELECT tenant FROM dev_audit WHERE event IN (:new,:old) AND resource_type=:r UNION "
+                             "SELECT s.tenant FROM dev_evidence_observations o JOIN dev_evidence_sources s "
+                             "ON s.id=o.source_id WHERE o.outcome=:e LIMIT :limit"),
+                        {"e": quarantine_receipts.EVENT, "new": quarantine_receipts.RECEIPT_EVENT,
+                         "old": quarantine_receipts.LEGACY_EVENT, "r": quarantine_receipts.RESOURCE,
+                         "limit": quarantine_receipts.MAX_RECEIPTS + 1}).scalars().all()
+    if len(tenants) > quarantine_receipts.MAX_RECEIPTS:
+        raise HTTPException(409, QUARANTINE_RECEIPT_ERROR)
+    for tenant in tenants:
+        _check_quarantine_receipts(c, tenant, legacy=not existed)
+
+
+def _record_quarantine_receipt(c, tenant, source_id):
+    try:
+        rows = _quarantine_rows(c, tenant, source_id)
+        anchors = _quarantine_anchors(c, tenant, source_id)
+        if len(rows) != 1 or len(anchors) != 1:
+            raise ValueError("Ambiguous changed-metadata observation.")
+        row = rows[0]
+        payload = quarantine_receipts.payload(row, anchors[0], "confirmed_observation", _quarantine_approval_pin(c, row))
+        _insert_quarantine_receipt(c, payload)
+        _record_quarantine_marker(c, payload)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, QUARANTINE_RECEIPT_ERROR) from None
 
 
 def _check_approved_lineage(c, tenant, source, snapshot):
@@ -1194,6 +1340,7 @@ def install_knowledge(app, ctx):
 
     def exact_source_identity(c, source_id, version_sha256, user, allowed):
         current = _source(c, source_id, user["tenant"])
+        _check_quarantine_receipts(c, user["tenant"])
         if current["status"] != "approved" or current["version_sha256"] != version_sha256:
             raise HTTPException(409, "Select the exact approved source version.")
         provenance = _provenance(current)
@@ -1472,6 +1619,7 @@ def install_knowledge(app, ctx):
     def source(source_id: int, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             current = _source(c, source_id, user["tenant"])
+            _check_quarantine_receipts(c, user["tenant"])
             result = _source_json(current)
             result["review_receipt"] = _review_receipt_status(c, current)
             result["safety_hold"] = _safety_hold(c, current, user)
@@ -1488,6 +1636,7 @@ def install_knowledge(app, ctx):
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             current = _source(c, source_id, user["tenant"])
+            _check_quarantine_receipts(c, user["tenant"])
             if current["status"] in {"revoked", "superseded"}:
                 raise HTTPException(409, "Revoked or superseded versions cannot be reapproved; submit a new version.")
             provenance = _provenance(current)
@@ -1561,6 +1710,7 @@ def install_knowledge(app, ctx):
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             source = _source(c, source_id, user["tenant"])
+            _check_quarantine_receipts(c, user["tenant"])
             concern = next((item for item in _pubmed_concerns(c, user["tenant"], source["url"])
                             if item["source_id"] == source_id and item["id"] == observation_id), None)
             if concern is None:
@@ -1611,6 +1761,7 @@ def install_knowledge(app, ctx):
     def observations(source_id: int, user=Depends(ctx.clinician)):
         with engine.begin() as c:
             current = _source(c, source_id, user["tenant"])
+            _check_quarantine_receipts(c, user["tenant"])
             rows = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
                                   "JOIN dev_users u ON u.id=o.recorded_by WHERE o.source_id=:s ORDER BY o.id DESC LIMIT 20"),
                              {"s": source_id}).mappings().all()
@@ -1642,6 +1793,7 @@ def install_knowledge(app, ctx):
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             current = _source(c, source_id, user["tenant"])
+            _check_quarantine_receipts(c, user["tenant"])
             if current["version_sha256"] != body.version_sha256 or current["snapshot_json"] is None:
                 raise HTTPException(409, "Select the exact discovery-linked source version.")
             original = _provenance(current)
@@ -1689,6 +1841,8 @@ def install_knowledge(app, ctx):
                     alias_withdrawals = _withdraw_trial_aliases(
                         c, user["tenant"], current["url"], actor_id=user["id"])
             ctx.audit(c, user, outcome, "evidence_source", source_id)
+            if outcome == quarantine_receipts.EVENT:
+                _record_quarantine_receipt(c, user["tenant"], source_id)
             recorded = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
                                       "JOIN dev_users u ON u.id=o.recorded_by WHERE o.id=:id"),
                                  {"id": observation_id}).mappings().one()

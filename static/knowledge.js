@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   let generation = 0;
-  let sourceGeneration = 0, discoveryView = 0, searchView = 0, inventoryView = 0;
+  let sourceGeneration = 0, discoveryView = 0, searchView = 0, citationView = 0, inventoryView = 0;
   let scopeProviders = [], manualCounts = null, inventoryAvailable = false;
   let discoveryProviders = [], discoveryEnabled = false, discoveryBusy = false;
   let selectedReceipt = null;
@@ -80,7 +80,7 @@
     return link;
   }
   function clearSearch() {
-    searchView++;$('results').replaceChildren();$('citation').replaceChildren();
+    searchView++;citationView++;$('results').replaceChildren();$('citation').replaceChildren();
   }
   function option(label,value) {const item=element('option',label);item.value=value;return item;}
   function selectedScope() {
@@ -390,8 +390,19 @@
       const resolve = element('button', 'Resolve stored citation and checksum'); resolve.type = 'button';
       resolve.addEventListener('click', () => action(async () => {
         if(generation!==expected||view!==searchView)return;
-        const citation = await api(`/knowledge/citations/${hit.chunk_id}`);
-        if (generation !== expected||view!==searchView) return;
+        const resolving=++citationView;
+        $('citation').replaceChildren();
+        let citation;
+        try {citation=await api(`/knowledge/citations/${hit.chunk_id}`);}
+        catch(error){
+          if(generation!==expected||view!==searchView||resolving!==citationView)return;
+          throw error;
+        }
+        if (generation !== expected||view!==searchView||resolving!==citationView) return;
+        if(citation.chunk_id!==hit.chunk_id||citation.source_id!==hit.source_id||
+            citation.version_sha256!==hit.version_sha256||citation.content_sha256!==hit.content_sha256||
+            citation.body!==hit.text)
+          throw new Error('Stored citation no longer matches this retrieved excerpt; no citation displayed.');
         $('citation').replaceChildren(element('h3', 'Resolved stored excerpt'), sourceLink(citation.url),
           element('p', `Version ${citation.version}; reviewed by ${citation.reviewed_by}; SHA-256 ${citation.content_sha256}`, 'meta'),
           element('pre', citation.body));

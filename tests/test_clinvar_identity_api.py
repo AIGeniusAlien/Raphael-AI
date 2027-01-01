@@ -109,10 +109,13 @@ class ClinVarIdentityAPITests(unittest.TestCase):
 
     def test_startup_reconciles_existing_alias_without_rehash_or_forged_human_review(self):
         alias = self.manual(ALIAS)
+        hit = self.hits()[0]
         source = self.intake(self.enriched())
         with patch("dev_knowledge._withdraw_clinvar_aliases", return_value=0):
             self.approve(source).raise_for_status()
         self.assertEqual(self.source(alias)["status"], "approved")
+        self.assertEqual(self.client.post(ROOT+"/search", json={"query":"violet", "top_k":1}).status_code,409)
+        self.assertEqual(self.client.get(hit["citation_path"]).status_code,409)
         init_knowledge_schema(self.engine)
         init_knowledge_schema(self.engine)
         self.assertEqual(self.source(source)["status"], "approved")

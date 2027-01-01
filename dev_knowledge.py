@@ -6,7 +6,6 @@ This SQLite FTS5 backend is lexical search, not an embedding or hybrid model.
 """
 
 import asyncio
-from contextlib import nullcontext
 import hashlib
 import ipaddress
 import os
@@ -372,15 +371,35 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
         return []
     match = " OR ".join('"' + token + '"' for token in tokens)
     params["q"] = match
-    with (nullcontext(connection) if connection is not None else engine.connect()) as c:
-        rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
-                              "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,dev_evidence_fts.body AS indexed_body,dev_evidence_fts.title AS indexed_title,bm25(dev_evidence_fts) AS lexical_rank" +
-                              _OBSERVATION_COLUMNS + " FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
-                              "JOIN dev_evidence_sources s ON s.id=ch.source_id "
-                              "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" +
-                              _OBSERVATION_JOIN + " WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
-                              + scope_sql + " ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
-                         params).mappings().all()
+    if connection is None:
+        # SQLite legacy transaction mode does not start a read transaction for
+        # SELECT. Explicitly bind preflight, candidate checks and ranking to one
+        # snapshot for model/assessment callers, without holding a lock during
+        # their later provider requests.
+        with engine.begin() as c:
+            c.exec_driver_sql("BEGIN")
+            return search_evidence(engine, tenant, query, top_k,
+                                   include_discovery_provenance=include_discovery_provenance,
+                                   discovery_scope=discovery_scope, connection=c)
+    c = connection
+    _check_retrieval_index(c, tenant)
+    # Check every lexically matched approved source before the scope/limit can
+    # hide damaged provenance or a recorded hold. Nonmatching source contents
+    # and pending/historical excerpts are not turned into retrieval candidates.
+    from pubmed.inventory_integrity import MATCHED_SOURCE_SQL
+    candidates = c.execute(text(MATCHED_SOURCE_SQL), params).scalars().all()
+    for source_id in candidates:
+        source = _source(c, source_id, tenant)
+        _, provenance, _ = _check_source_lineage(c, source)
+        _check_approved_lineage(c, tenant, source, provenance)
+    rows = c.execute(text("SELECT ch.chunk_id,ch.ordinal,ch.body AS chunk_body,s.*, "
+                          "u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256,dev_evidence_fts.body AS indexed_body,dev_evidence_fts.title AS indexed_title,bm25(dev_evidence_fts) AS lexical_rank" +
+                          _OBSERVATION_COLUMNS + " FROM dev_evidence_fts JOIN dev_evidence_chunks ch ON ch.chunk_id=dev_evidence_fts.chunk_id "
+                          "JOIN dev_evidence_sources s ON s.id=ch.source_id "
+                          "LEFT JOIN dev_users u ON u.id=s.reviewed_by LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" +
+                          _OBSERVATION_JOIN + " WHERE dev_evidence_fts MATCH :q AND s.tenant=:t AND s.status='approved' "
+                          + scope_sql + " ORDER BY lexical_rank,s.id,ch.ordinal LIMIT :k"),
+                     params).mappings().all()
     results = []
     checked_sources = {}
     for row in rows:
@@ -449,43 +468,106 @@ def _inventory_budget(c, tenant):
         raise HTTPException(409, INVENTORY_LIMIT)
 
 
+def _check_source_lineage(c, source):
+    try:
+        identifiers = _check_all_chunks(c, source)
+        snapshot = _provenance(source)
+        _monitor_state(source, snapshot)
+        if snapshot is None:
+            if source["last_observation_outcome"] is not None:
+                raise ValueError("Observation without original snapshot.")
+            scope = None
+        else:
+            scope = snapshot_scope(snapshot, source["url"])
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, "Stored discovery scope requires integrity review.") from None
+    return identifiers, snapshot, scope
+
+
+def _check_approved_lineage(c, tenant, source, snapshot):
+    """A stored approved flag alone is not evidence eligibility."""
+    try:
+        if (source["tenant"] != tenant or source["status"] != "approved"
+                or not source["reviewed_by"] or not source["reviewed_at"]
+                or source["last_observation_outcome"] == "metadata_changed_quarantined"):
+            raise ValueError("Inconsistent approval lineage.")
+        reviewer = c.execute(text("SELECT 1 FROM dev_users WHERE id=:i AND tenant=:t"),
+                             {"i": source["reviewed_by"], "t": tenant}).scalar()
+        duplicate = c.execute(text(
+            "SELECT 1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u "
+            "AND status='approved' AND id!=:i LIMIT 1"),
+            {"t": tenant, "u": source["url"], "i": source["id"]}).scalar()
+        if not reviewer or duplicate:
+            raise ValueError("Inconsistent review identity or active version.")
+        clinvar = _clinvar_version_requirement(c, source, snapshot)
+        trial = _trial_quarantine_requirement(c, source, snapshot)
+        if (_pubmed_concerns(c, tenant, source["url"])
+                or (clinvar and clinvar["approval_blocked"])
+                or (trial and trial["approval_blocked"])):
+            raise ValueError("Approved source has recorded hold.")
+        _check_exact_url_quarantine(c, source, snapshot)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        raise HTTPException(409, "Stored source approval lineage requires integrity review.") from None
+
+
+def _check_index_membership(c, tenant, expected):
+    from pubmed.inventory_integrity import INDEX_MEMBERSHIP_SQL, reconcile_index
+    try:
+        indexed = c.execute(text(INDEX_MEMBERSHIP_SQL),
+                            {"t": tenant, "limit": MAX_INVENTORY_CHUNKS + 1}).mappings()
+        reconcile_index(expected, indexed)
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored evidence index membership requires integrity review.") from None
+
+
+def _check_retrieval_index(c, tenant):
+    """Reconcile all stored approved chunk IDs before FTS ranking.
+
+    Unlike inventory, unrelated nonmatching source content and unindexed
+    historical/pending content need not pass full lineage verification here.
+    This preserves explicit lexical search while detecting missing index rows,
+    duplicate matches and ineligible index entries even when MATCH misses them.
+    """
+    from pubmed.inventory_integrity import APPROVED_CHUNK_MEMBERSHIP_SQL, approved_membership
+    _inventory_budget(c, tenant)
+    try:
+        expected = approved_membership(c.execute(text(APPROVED_CHUNK_MEMBERSHIP_SQL),
+                                                  {"t": tenant}).mappings())
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(409, "Stored approved chunk membership requires integrity review.") from None
+    _check_index_membership(c, tenant, expected)
+
+
 def discovery_inventory(c, tenant):
     """Verify the tenant's stored versions and index membership in one snapshot.
 
     Call inside a transaction. Original query scope is not specialty relevance,
     clinical competence, clinical currency, source truth or permission verification.
     """
-    from pubmed.inventory_integrity import INDEX_MEMBERSHIP_SQL, reconcile_index
-
     _inventory_budget(c, tenant)
     providers = inventory_template()
     index = {(provider["id"], topic["id"]): topic
              for provider in providers for topic in provider["topics"]}
     manual, totals = empty_counts(), empty_counts()
-    identities = set()
     expected_index = {}
     linked = 0
     rows = c.execute(text(
-        "SELECT s.*,u.username AS reviewed_by_username,u.tenant AS reviewer_tenant,"
+        "SELECT s.*,u.username AS reviewed_by_username,"
         "d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
         " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
         "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
         " WHERE s.tenant=:t ORDER BY s.id"), {"t": tenant}).mappings()
     try:
         for source in rows:
-            identifiers = _check_all_chunks(c, source)
-            snapshot = _provenance(source)
-            _monitor_state(source, snapshot)
+            identifiers, snapshot, scope = _check_source_lineage(c, source)
             status = source["status"]
             if snapshot is None:
-                if source["last_observation_outcome"] is not None:
-                    raise ValueError("Observation without original snapshot.")
                 manual[status] += 1
             else:
                 linked += 1
                 if linked > MAX_LINKED_VERSIONS:
                     raise HTTPException(409, INVENTORY_LIMIT)
-                topic = index[snapshot_scope(snapshot, source["url"])]
+                topic = index[scope]
                 topic["source_versions_by_status"][status] += 1
                 if (status == "approved" and snapshot["provider"] == "clinvar"
                         and snapshot["record"].get("vcv_accession_version_reported")):
@@ -493,23 +575,9 @@ def discovery_inventory(c, tenant):
             totals[status] += 1
             if status != "approved":
                 continue
-            if (not source["reviewed_by"] or not source["reviewed_at"]
-                    or source["reviewer_tenant"] != tenant
-                    or source["url"] in identities
-                    or source["last_observation_outcome"] == "metadata_changed_quarantined"):
-                raise ValueError("Inconsistent approval lineage.")
-            identities.add(source["url"])
-            clinvar = _clinvar_version_requirement(c, source, snapshot)
-            trial = _trial_quarantine_requirement(c, source, snapshot)
-            if (_pubmed_concerns(c, tenant, source["url"])
-                    or (clinvar and clinvar["approval_blocked"])
-                    or (trial and trial["approval_blocked"])):
-                raise ValueError("Approved source has recorded hold.")
-            _check_exact_url_quarantine(c, source, snapshot)
+            _check_approved_lineage(c, tenant, source, snapshot)
             expected_index.update((identifier, source["id"]) for identifier in identifiers)
-        indexed = c.execute(text(INDEX_MEMBERSHIP_SQL),
-            {"t": tenant, "limit": MAX_INVENTORY_CHUNKS + 1}).mappings()
-        reconcile_index(expected_index, indexed)
+        _check_index_membership(c, tenant, expected_index)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise HTTPException(409, INVENTORY_INTEGRITY) from None
     return {"providers": providers, "manual_source_versions_by_status": manual,
@@ -1506,8 +1574,9 @@ def install_knowledge(app, ctx):
                     "identity_alias_withdrawals": alias_withdrawals}
 
     @router.post("/search")
-    def search(body: SearchIn, user=Depends(ctx.clinician)):
+    def search(body: SearchIn, request: Request, user=Depends(ctx.clinician)):
         from medical_terms import expand_query
+        from dev_account import session_active
         scope = None
         if body.discovery_scope is not None:
             try:
@@ -1520,11 +1589,15 @@ def install_knowledge(app, ctx):
             # Alias selection and resulting retrieval share a durable SQLite
             # snapshot. A concurrent revocation cannot interleave the two.
             c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             normalization = expand_query(engine,user["tenant"],body.query,connection=c) if body.use_terms else {"query":body.query,"status":"disabled","mappings":[]}
             if normalization["status"] == "integrity_review_required":
                 raise HTTPException(409, "Stored terminology integrity requires review; no alias search was performed.")
             results = search_evidence(engine, user["tenant"], normalization["query"], body.top_k,
                                       include_discovery_provenance=True, discovery_scope=scope, connection=c)
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             ctx.audit(c, user, "search_evidence", "evidence_source")
         return {"results": results, "normalization": normalization, "retrieval_method": "sqlite_fts5_lexical",
                 "discovery_scope": {"provider": scope[0], "topic": scope[1]} if scope else None,
@@ -1532,25 +1605,31 @@ def install_knowledge(app, ctx):
                           + (" Scope is the original discovery query, not verified specialty relevance." if scope else "")}
 
     @router.get("/citations/{chunk_id}")
-    def citation(chunk_id: str, user=Depends(ctx.clinician)):
+    def citation(chunk_id: str, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import session_active
         with engine.begin() as c:
             c.exec_driver_sql("BEGIN IMMEDIATE")
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             row = c.execute(text("SELECT ch.*,s.url,s.title,s.version,s.content_sha256,s.version_sha256,s.reviewed_at,"
                                  "s.license_declaration,u.username AS reviewed_by,d.snapshot_json,d.snapshot_sha256" +
                                  _OBSERVATION_COLUMNS + " FROM dev_evidence_chunks ch "
-                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id JOIN dev_users u ON u.id=s.reviewed_by "
+                                 "JOIN dev_evidence_sources s ON s.id=ch.source_id LEFT JOIN dev_users u ON u.id=s.reviewed_by "
                                  "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
                                  " WHERE ch.chunk_id=:id AND s.tenant=:t AND s.status='approved'"),
                             {"id": chunk_id, "t": user["tenant"]}).mappings().first()
             if not row:
                 raise HTTPException(404, "Approved citation not found.")
+            _inventory_budget(c, user["tenant"])
             stored_source = _source(c, row["source_id"], user["tenant"])
-            _checked_chunk(stored_source, _checked_chunks(stored_source), row["ordinal"], row["body"], row["chunk_id"])
+            _, provenance, _ = _check_source_lineage(c, stored_source)
+            _check_approved_lineage(c, user["tenant"], stored_source, provenance)
+            if not session_active(c, request, user):
+                raise HTTPException(401, "Session revoked.")
             ctx.audit(c, user, "resolve_evidence_citation", "evidence_source", row["source_id"])
             result = {key: value for key, value in row.items() if key not in {
                 "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",
                 "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
-            provenance = _provenance(row)
             return dict(result, discovery_provenance=provenance, metadata_monitor=_monitor_state(row, provenance),
                         review_status="clinician_reviewed_not_independently_verified")
 

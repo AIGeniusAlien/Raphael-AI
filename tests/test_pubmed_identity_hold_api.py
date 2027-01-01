@@ -99,6 +99,10 @@ class PubMedIdentityHoldAPITests(unittest.TestCase):
             self.observe(primary,self.concern(primary)).raise_for_status()
         self.assertEqual(self.source(alias)["status"],"approved")
         self.assertTrue(self.source(alias)["safety_hold"]["hold_active"])
+        # Even a stale approved flag and intact FTS row cannot reach a model or
+        # resolve a current citation after a recorded recognized-identity hold.
+        self.assertEqual(self.client.post(ROOT+"/search", json={"query":"violet"}).status_code,409)
+        self.assertEqual(self.client.get(hit["citation_path"]).status_code,409)
         init_knowledge_schema(self.engine)
         init_knowledge_schema(self.engine)
         after=self.source(alias)

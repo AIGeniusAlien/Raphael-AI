@@ -85,9 +85,9 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
         thread_for(c,identifier,user,True)
         from dev_account import session_active
         if not session_active(c,request,user):raise HTTPException(403,'Session no longer active.')
-    def retrieve(user,question,population):
+    def retrieve(user,question,population,backend):
         if evidence_provider:return evidence_provider(user,question)
-        if os.getenv('RAPHAEL_STREAM_EVIDENCE_BACKEND','sqlite')=='qdrant':
+        if backend=='qdrant':
             from curated_evidence import search
             return search(question[:1000],6,population=population)
         from dev_knowledge import search_evidence
@@ -138,13 +138,16 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
         raise HTTPException(404,'Retrieved citation not found in your conversation.')
     @router.post('/threads/{identifier}/stream')
     def stream(identifier:int,body:Prompt,request:Request,user=Depends(patient_user)):
+        from dev_evidence_context import load_history,provider_history,verify_context
+        backend='qdrant' if os.getenv('RAPHAEL_STREAM_EVIDENCE_BACKEND','sqlite')=='qdrant' else 'sqlite'
         generation=secrets.token_urlsafe(24);notice=safety_notice(body.content);model=os.getenv('LLM_MODEL','gpt-4o-mini')
         with engine.begin() as c:
             c.exec_driver_sql('BEGIN IMMEDIATE');thread=thread_for(c,identifier,user,True)
             authorized_patient=ctx.patient_for(c,thread['patient_id'],user)
             population=population_for(authorized_patient.get('dob'))
             if c.execute(text("SELECT 1 FROM dev_patient_ai_messages WHERE thread_id=:id AND status='streaming'"),{'id':identifier}).first():raise HTTPException(409,'Stop or finish the active generation first.')
-            history=[dict(r) for r in c.execute(text("SELECT role,content FROM dev_patient_ai_messages WHERE thread_id=:id AND status='complete' ORDER BY id DESC LIMIT 10"),{'id':identifier}).mappings()][::-1]
+            history_rows=load_history(c,identifier,patient=True)
+            history=provider_history(history_rows)
             c.execute(text("INSERT INTO dev_patient_ai_messages(thread_id,role,content,status,origin,created_at) VALUES (:id,'user',:v,'complete','patient',:at)"),{'id':identifier,'v':body.content,'at':now()})
             c.execute(text("INSERT INTO dev_patient_ai_messages(thread_id,role,content,status,generation_id,model,origin,created_at) VALUES (:id,'assistant','','streaming',:g,:m,:o,:at)"),{'id':identifier,'g':generation,'m':None if notice else model,'o':'safety_rule' if notice else 'model_provisional','at':now()})
             context={'scope':'general_education_no_chart_context'}
@@ -157,7 +160,7 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
         try:
             if not notice:
                 with engine.connect() as c:active(c,identifier,user,request)
-                evidence=[public_evidence(item) for item in retrieve(user,body.content,population)]
+                evidence=[public_evidence(item) for item in retrieve(user,body.content,population,backend)]
             with engine.begin() as c:c.execute(text('UPDATE dev_patient_ai_messages SET evidence=:e WHERE generation_id=:g'),{'e':json.dumps(evidence),'g':generation})
         except Exception:
             with engine.begin() as c:c.execute(text("UPDATE dev_patient_ai_messages SET status='failed' WHERE generation_id=:g"),{'g':generation})
@@ -178,6 +181,13 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
                     content=notice;status='safety_notice';yield event('safety_notice',{'text':notice,'origin':'deterministic_phrase_notice_not_triage'});return
                 if not evidence:
                     status='abstained';content='No sufficiently relevant reviewed evidence was retrieved.No conversational model request was made.';yield event('abstained',{'text':content});return
+                phase='evidence_eligibility'
+                with engine.connect() as c:
+                    c.exec_driver_sql('BEGIN')
+                    active(c,identifier,user,request)
+                    if c.execute(text('SELECT status FROM dev_patient_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation no longer active.')
+                    verify_context(c,user['tenant'],evidence,history_rows,patient=True,backend=backend)
+                phase='provider_stream'
                 from dev_intelligence import openai_tokens
                 source=iter((token_provider or openai_tokens)(messages,model))
                 for delta in source:
@@ -196,34 +206,44 @@ def install_patient_ai(app,ctx,token_provider=None,evidence_provider=None):
                 content=re.sub(r'\[([^\[\]]+)\]',lambda m:'['+aliases.get(m.group(1),m.group(1))+']',content)
                 yield event('canonical',{'text':content})
                 if os.getenv('RAPHAEL_VERIFY_CLAIMS')=='1':
-                    phase='claim_support'
+                    phase='evidence_eligibility'
                     from rag.claim_support import screen_claims
                     with engine.connect() as c:
+                        c.exec_driver_sql('BEGIN')
                         active(c,identifier,user,request)
                         if c.execute(text('SELECT status FROM dev_patient_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation no longer active.')
+                        verify_context(c,user['tenant'],evidence,history_rows,patient=True,backend=backend)
+                    phase='claim_support'
                     claim_screen=screen_claims(content,evidence,population=population,model=model)
                     with engine.connect() as c:
                         active(c,identifier,user,request)
                         if c.execute(text('SELECT status FROM dev_patient_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation no longer active.')
                     if claim_screen.get('status')!='passed':
                         status='blocked';yield event('safety_blocked',{'notice':'The draft did not pass claim-support review.Do not rely on this text;ask your clinician.'});return
-                with engine.connect() as c:
+                phase='completion_authorization'
+                with engine.begin() as c:
+                    c.exec_driver_sql('BEGIN IMMEDIATE')
                     active(c,identifier,user,request)
                     if c.execute(text('SELECT status FROM dev_patient_ai_messages WHERE generation_id=:g'),{'g':generation}).scalar()!='streaming':raise HTTPException(409,'Generation no longer active.')
+                    phase='evidence_eligibility'
+                    verify_context(c,user['tenant'],evidence,history_rows,patient=True,backend=backend)
+                    c.execute(text("UPDATE dev_patient_ai_messages SET content=:v,status='complete',claim_screen=:cs WHERE generation_id=:g"),{'v':content,'cs':json.dumps(claim_screen) if claim_screen else None,'g':generation})
                 status='complete';yield event('complete',{'notice':'General education,not clinician-approved instructions.Source membership is not factuality verification.'})
-            except GeneratorExit:status='cancelled';raise
+            except GeneratorExit:
+                if status!='complete':status='cancelled'
+                raise
             except HTTPException:
                 status='cancelled';yield event('cancelled',{'notice':'Consent,account or record access is no longer active.'})
             except Exception as error:
                 from rag.claim_support import ClaimScreenUnavailable
                 failure_code=phase+':'+(error.failure_code if isinstance(error,ClaimScreenUnavailable) else type(error).__name__)
-                yield event('error',{'notice':'Generation failed or citation validation was invalid.Provisional text is not medical advice.','failure_code':failure_code})
+                yield event('error',{'notice':('Reviewed evidence or historical context is no longer eligible. Ask in a new conversation or contact the development operator. Provisional text is not medical advice.' if failure_code=='evidence_eligibility:EvidenceContextUnavailable' else 'Generation failed or citation validation was invalid.Provisional text is not medical advice.'),'failure_code':failure_code})
             finally:
                 if source is not None and hasattr(source,'close'):
                     try:source.close()
                     except Exception:status='failed'
                 with engine.begin() as c:
-                    c.execute(text("UPDATE dev_patient_ai_messages SET content=:v,status=CASE WHEN status='cancelled' THEN 'cancelled' ELSE :s END,claim_screen=:cs,failure_code=:fc WHERE generation_id=:g"),{'v':content,'s':status,'g':generation,'cs':json.dumps(claim_screen) if claim_screen else None,'fc':failure_code})
+                    c.execute(text("UPDATE dev_patient_ai_messages SET content=:v,status=CASE WHEN status='cancelled' THEN 'cancelled' ELSE :s END,claim_screen=:cs,failure_code=:fc WHERE generation_id=:g AND status IN ('streaming','cancelled')"),{'v':content,'s':status,'g':generation,'cs':json.dumps(claim_screen) if claim_screen else None,'fc':failure_code})
                     ctx.audit(c,user,'patient_ai_'+status,'patient_ai_thread',identifier)
         return StreamingResponse(events(),media_type='text/event-stream',headers={'Cache-Control':'no-store','X-Accel-Buffering':'no'})
     app.include_router(router)

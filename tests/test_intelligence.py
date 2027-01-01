@@ -37,7 +37,9 @@ class IntelligenceTests(unittest.TestCase):
         self.client=TestClient(self.app);self.addCleanup(self.client.close);self.login()
         self.patient=self.client.post('/api/dev/patients',json={'name':'Synthetic','patient_username':'patient'}).json()
         self.encounter=self.client.post(f"/api/dev/patients/{self.patient['id']}/encounters",json={'title':'Synthetic encounter'}).json()
-        evidence=patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture-1','title':'Synthetic nonclinical fixture','text':'Nonclinical test data','url':'https://example.org/fixture'}]);evidence.start();self.addCleanup(evidence.stop)
+        # These protocol tests use fabricated retrieval payloads, not approved source rows.
+        guard=patch('dev_evidence_context.verify_local_evidence');guard.start();self.addCleanup(guard.stop)
+        evidence=patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture-1','retrieval_method':'sqlite_fts5_lexical','title':'Synthetic nonclinical fixture','text':'Nonclinical test data','url':'https://example.org/fixture'}]);evidence.start();self.addCleanup(evidence.stop)
 
     def login(self,name='doctor',tenant='one'):
         r=self.client.post('/api/dev/login',json={'tenant':tenant,'username':name,'password':self.password});self.assertEqual(r.status_code,200,r.text)
@@ -443,7 +445,7 @@ class IntelligenceTests(unittest.TestCase):
 
     def test_registered_qdrant_labels_are_canonicalized_and_unknown_labels_fail(self):
         thread=self.thread();path=f'/api/dev/intelligence/threads/{thread}'
-        with patch.dict(os.environ,{'RAPHAEL_STREAM_EVIDENCE_BACKEND':'qdrant'}),patch('curated_evidence.search',return_value=[{'chunk_id':'immutable-fixture-id','text':'Synthetic nonclinical fixture'}]):
+        with patch.dict(os.environ,{'RAPHAEL_STREAM_EVIDENCE_BACKEND':'qdrant'}),patch('curated_evidence.search',return_value=[{'chunk_id':'immutable-fixture-id','retrieval_method':'qdrant_semantic_bm25_rrf','text':'Synthetic nonclinical fixture'}]):
             self.provider=lambda m,v:iter(['Synthetic draft [E1]'])
             response=self.client.post(path+'/stream',json={'content':'Synthetic alias check'})
             self.assertIn('event: canonical',response.text);self.assertIn('event: complete',response.text)

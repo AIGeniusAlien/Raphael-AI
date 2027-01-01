@@ -111,7 +111,7 @@ class ChartAccessTests(unittest.TestCase):
         install_intelligence(self.app,self.ctx,token_provider=provider)
         self.login('patient');self.grant();self.login('other')
         thread=self.client.post('/api/dev/intelligence/threads',json={'title':'Synthetic chart-scoped conversation','patient_id':self.patient}).json()['id']
-        with patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic fixture'}]):
+        with patch('dev_evidence_context.verify_local_evidence'),patch('dev_knowledge.search_evidence',return_value=[{'chunk_id':'fixture','title':'Synthetic fixture'}]):
             response=self.client.post(f'/api/dev/intelligence/threads/{thread}/stream',json={'content':'Synthetic chart concern'})
         self.assertIn('event: cancelled',response.text);self.assertNotIn('MUST-NOT-APPEAR',response.text)
         self.assertEqual(self.client.get(f'/api/dev/intelligence/threads/{thread}').status_code,404)

@@ -673,12 +673,25 @@ def _receipt_row(c, source_id):
                      {"id": source_id, "bytes": review_receipts.MAX_RECEIPT_BYTES}).mappings().first()
 
 
+def _receipt_events(c, tenant, event, source_id=None):
+    # Do not filter by resource_type: malformed/incorrect markers must not
+    # disappear from membership. Keep payloads bounded before loading.
+    limit = (3 if source_id is not None else 2 * MAX_INVENTORY_VERSIONS + 1)
+    return c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=120 "
+                          "THEN resource_type ELSE NULL END AS resource_type,"
+                          "CASE WHEN length(CAST(created_at AS BLOB))<=80 THEN created_at ELSE NULL END AS created_at "
+                          "FROM dev_audit WHERE tenant=:t AND event=:e"
+                          + (" AND resource_id=:id" if source_id is not None else "")
+                          + " ORDER BY id LIMIT :limit"),
+                     {"t": tenant, "e": event, "id": source_id, "limit": limit}).mappings().all()
+
+
 def _receipt_anchors(c, tenant, source_id=None):
-    return c.execute(text("SELECT resource_id,actor_id FROM dev_audit WHERE tenant=:t AND event=:e "
-                          "AND resource_type=:r" + (" AND resource_id=:id" if source_id is not None else "")
-                          + " LIMIT :limit"),
-                     {"t": tenant, "e": review_receipts.EVENT, "r": review_receipts.RESOURCE,
-                      "id": source_id, "limit": MAX_INVENTORY_VERSIONS + 1}).mappings().all()
+    return _receipt_events(c, tenant, review_receipts.EVENT, source_id)
+
+
+def _receipt_closures(c, tenant, source_id=None):
+    return _receipt_events(c, tenant, review_receipts.CLOSE_EVENT, source_id)
 
 
 def _check_review_receipt(c, source):
@@ -687,9 +700,9 @@ def _check_review_receipt(c, source):
         if row is None:
             raise ValueError("No exact review receipt.")
         review_receipts.verify_source(row, source)
-        anchors = _receipt_anchors(c, source["tenant"], source["id"])
-        if len(anchors) != 1 or anchors[0]["actor_id"] != source["reviewed_by"]:
-            raise ValueError("Review receipt audit anchor differs.")
+        return review_receipts.verify_anchors(row, review_receipts.verify(row),
+            _receipt_anchors(c, source["tenant"], source["id"]),
+            _receipt_closures(c, source["tenant"], source["id"]))
     except (ValueError, TypeError, KeyError, RecursionError):
         raise HTTPException(409, REVIEW_RECEIPT_ERROR) from None
 
@@ -699,13 +712,14 @@ def _review_receipt_status(c, source):
     if source["status"] != "approved":
         return {"status": "not_currently_approved", "approval_sha256": None}
     row = _receipt_row(c, source["id"])
-    if row is None and not _receipt_anchors(c, source["tenant"], source["id"]):
+    if (row is None and not _receipt_anchors(c, source["tenant"], source["id"])
+            and not _receipt_closures(c, source["tenant"], source["id"])):
         return {"status": "explicit_review_required", "approval_sha256": None}
     try:
-        _check_review_receipt(c, source)
+        audit_status = _check_review_receipt(c, source)
     except HTTPException:
         return {"status": "integrity_review_required", "approval_sha256": None}
-    return {"status": "exact_review_recorded", "approval_sha256": row["approval_sha256"]}
+    return {"status": "exact_review_recorded", "approval_sha256": row["approval_sha256"], "audit_status": audit_status}
 
 
 def _review_membership(c, tenant, *, require_current=True):
@@ -717,9 +731,11 @@ def _review_membership(c, tenant, *, require_current=True):
         sources = c.execute(text("SELECT id,status FROM dev_evidence_sources WHERE tenant=:t LIMIT :limit"),
                             params).mappings().all()
         anchors = _receipt_anchors(c, tenant)
-        if any(len(rows) > MAX_INVENTORY_VERSIONS for rows in (receipts, sources, anchors)):
+        closures = _receipt_closures(c, tenant)
+        if (any(len(rows) > MAX_INVENTORY_VERSIONS for rows in (receipts, sources, anchors))
+                or len(closures) > 2 * MAX_INVENTORY_VERSIONS):
             raise ValueError("Review membership exceeds bounded inventory.")
-        return review_receipts.reconcile(receipts, sources, anchors, require_current=require_current)
+        return review_receipts.reconcile(receipts, sources, anchors, closures, require_current=require_current)
     except (ValueError, TypeError, KeyError, RecursionError):
         raise HTTPException(409, REVIEW_RECEIPT_ERROR) from None
 
@@ -739,24 +755,34 @@ def _record_review_receipt(c, source, user, ctx):
                    "(source_id,tenant,approval_json,approval_sha256,state,state_sha256) "
                    "VALUES(:id,:t,:j,:h,'approved',:s)"),
               {"id": source["id"], "t": source["tenant"], "j": raw, "h": pin, "s": state_pin})
-    ctx.audit(c, user, review_receipts.EVENT, review_receipts.RESOURCE, source["id"])
+    ctx.audit(c, user, review_receipts.EVENT, review_receipts.approval_resource(pin), source["id"])
 
 
-def _close_review_receipt(c, source_id, state):
+def _close_review_receipt(c, source_id, state, *, actor_id=None):
     row = _receipt_row(c, source_id)
     if row is None:
         return  # Legacy approvals never silently receive a receipt.
     try:
-        review_receipts.verify(row)
+        payload = review_receipts.verify(row)
+        review_receipts.verify_anchors(row, payload,
+            _receipt_anchors(c, row["tenant"], source_id), _receipt_closures(c, row["tenant"], source_id))
         if row["state"] == state:
             return
+        if row["state"] == "revoked" or (row["state"] == "superseded" and state != "revoked"):
+            raise ValueError("Invalid terminal transition.")
         pin = review_receipts.state_digest(row["approval_sha256"], state)
+        at = _now()
+        resource = review_receipts.closure_resource(row["approval_sha256"], state, actor_id, at)
     except (ValueError, TypeError, KeyError, RecursionError):
         # Safe withdrawal still succeeds; do not rewrite a damaged receipt.
         # Its unresolved mismatch continues to block evidence retrieval.
         return
     c.execute(text("UPDATE dev_evidence_review_receipts SET state=:s,state_sha256=:h WHERE source_id=:id"),
               {"s": state, "h": pin, "id": source_id})
+    c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
+                   "VALUES(:t,:a,:e,:r,:i,:at)"),
+              {"t": row["tenant"], "a": actor_id, "e": review_receipts.CLOSE_EVENT,
+               "r": resource, "i": source_id, "at": at})
 
 
 QUARANTINE_RECEIPT_ERROR = "Stored quarantine history requires integrity review; a missing hold is not clearance."
@@ -1040,8 +1066,8 @@ def _check_exact_url_quarantine(c, current, provenance):
             raise HTTPException(409, "Use matching metadata at or after the last quarantine observation.") from None
 
 
-def _withdraw_source(c, source_id):
-    _close_review_receipt(c, source_id, "revoked")
+def _withdraw_source(c, source_id, *, actor_id=None):
+    _close_review_receipt(c, source_id, "revoked", actor_id=actor_id)
     c.execute(text("DELETE FROM dev_evidence_fts WHERE chunk_id IN (SELECT chunk_id FROM dev_evidence_chunks WHERE source_id=:id)"),
               {"id": source_id})
     c.execute(text("UPDATE dev_evidence_sources SET status='revoked' WHERE id=:id"), {"id": source_id})
@@ -1114,7 +1140,7 @@ def _withdraw_pubmed_aliases(c, tenant, canonical_url, *, actor_id=None, reconci
     for row in rows:
         if pubmed_record_identity(row["url"]) != canonical_url:
             continue
-        _withdraw_source(c, row["id"])
+        _withdraw_source(c, row["id"], actor_id=actor_id)
         c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
                        "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
                   {"t": tenant, "a": actor_id, "e": "pubmed_identity_hold_reconciled" if reconciled
@@ -1270,7 +1296,7 @@ def _withdraw_clinvar_aliases(c, tenant, canonical, *, actor_id=None, reconciled
     for row in rows:
         if clinvar_record_identity(row["url"]) != canonical:
             continue
-        _withdraw_source(c, row["id"])
+        _withdraw_source(c, row["id"], actor_id=actor_id)
         c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
                        "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
                   {"t": tenant, "a": actor_id, "e": "clinvar_identity_version_reconciled" if reconciled
@@ -1354,7 +1380,7 @@ def _withdraw_trial_aliases(c, tenant, canonical, *, actor_id=None, reconciled=F
     for row in rows:
         if clinicaltrial_record_identity(row["url"]) != canonical:
             continue
-        _withdraw_source(c, row["id"])
+        _withdraw_source(c, row["id"], actor_id=actor_id)
         c.execute(text("INSERT INTO dev_audit(tenant,actor_id,event,resource_type,resource_id,created_at) "
                        "VALUES(:t,:a,:e,'evidence_source',:id,:at)"),
                   {"t": tenant, "a": actor_id, "e": "trial_identity_quarantine_reconciled" if reconciled
@@ -1925,7 +1951,8 @@ def install_knowledge(app, ctx):
             if receipt is not None:
                 _check_review_receipt(c, current)
             else:
-                if _receipt_anchors(c, user["tenant"], source_id):
+                if (_receipt_anchors(c, user["tenant"], source_id)
+                        or _receipt_closures(c, user["tenant"], source_id)):
                     raise HTTPException(409, REVIEW_RECEIPT_ERROR)
                 if current["status"] == "approved" and (body is None or
                         body.version_sha256 != current["version_sha256"] or not body.provenance_reviewed):
@@ -1937,7 +1964,7 @@ def install_knowledge(app, ctx):
                                        "AND status='approved' AND id!=:id"),
                                   {"t": user["tenant"], "u": current["url"], "id": source_id}).scalars().all()
             for prior_id in prior_ids:
-                _close_review_receipt(c, prior_id, "superseded")
+                _close_review_receipt(c, prior_id, "superseded", actor_id=user["id"])
             c.execute(text("UPDATE dev_evidence_sources SET status='superseded' WHERE tenant=:t AND url=:u "
                            "AND status='approved' AND id!=:id"),
                       {"t": user["tenant"], "u": current["url"], "id": source_id})
@@ -1998,7 +2025,7 @@ def install_knowledge(app, ctx):
         from dev_account import exact_session_transaction
         with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
-            _withdraw_source(c, source_id)
+            _withdraw_source(c, source_id, actor_id=user["id"])
             ctx.audit(c, user, "revoke_evidence_source", "evidence_source", source_id)
             try:
                 return _source_json(c, _source(c, source_id, user["tenant"]))
@@ -2082,7 +2109,7 @@ def install_knowledge(app, ctx):
             observation_id = row.lastrowid
             alias_withdrawals = 0
             if outcome == "metadata_changed_quarantined":
-                _withdraw_source(c, source_id)
+                _withdraw_source(c, source_id, actor_id=user["id"])
                 if candidate["provider"] == "pubmed" and publication_safety_concern(candidate["record"]):
                     alias_withdrawals = _withdraw_pubmed_aliases(
                         c, user["tenant"], current["url"], actor_id=user["id"])

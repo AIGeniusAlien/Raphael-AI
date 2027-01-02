@@ -905,3 +905,20 @@ test('individual source intake diagnostics distinguish pinned, legacy and damage
     }
   }
 });
+
+test('review receipt details distinguish exact original approval audit from legacy membership',async()=>{
+  for(const [auditStatus,notice] of [
+    ['exact_approval_audit_recorded','Original local approval audit binds this exact receipt'],
+    ['legacy_approval_audit_unpinned','Legacy review receipt has a membership-only audit'],
+  ]){
+    const source={...concernSource,id:63,status:'approved',discovery_provenance:null,safety_hold:null,
+      review_receipt:{status:'exact_review_recorded',approval_sha256:'a'.repeat(64),audit_status:auditStatus}};
+    const c=controller(false,path=>{
+      assert.equal(path,'/api/dev/knowledge/sources/63');return {status:200,data:source};
+    },[source]);
+    await turn();
+    c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+    assert.ok(texts(c.elements.get('source-detail')).some(t=>t.includes(notice)));
+    assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+  }
+});

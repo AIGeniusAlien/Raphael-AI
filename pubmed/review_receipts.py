@@ -24,7 +24,12 @@ CREATE INDEX IF NOT EXISTS dev_evidence_review_audit_anchor
  ON dev_audit(tenant,event,resource_type,resource_id);
 """
 EVENT = "record_evidence_review_receipt"
-RESOURCE = "evidence_source"
+RESOURCE = "evidence_source"  # legacy membership-only audit
+APPROVAL_PREFIX = "evidence_review:v1:"
+CLOSE_EVENT = "close_evidence_review_receipt"
+CLOSE_PREFIX = "evidence_review_close:v1:"
+EXACT = "exact_approval_audit_recorded"
+LEGACY = "legacy_approval_audit_unpinned"
 STATES = {"approved", "revoked", "superseded"}
 MAX_RECEIPT_BYTES = 16000
 FIELDS = ("tenant", "url", "version", "version_sha256", "content_sha256",
@@ -102,35 +107,83 @@ def verify_source(row, source):
         raise ValueError("Exact approved version differs from recorded review.")
 
 
-def reconcile(receipts, sources, anchors, *, require_current=True):
-    """Compare all recorded receipt states/IDs, and every current approved ID.
+def approval_resource(pin):
+    if not _hash(pin):
+        raise ValueError("Invalid approval audit digest.")
+    return APPROVAL_PREFIX + pin
 
-    Sources are intentionally lightweight membership rows. Full exact version
-    checks remain at matched/citation/dispatch boundaries, keeping unrelated
-    nonmatching excerpt content out of search candidate verification.
-    A narrowly scoped historical/migration caller may allow a never-pinned
-    legacy active approval, but recorded receipt/anchor membership is still
-    mandatory. Return verified immutable identity metadata for history checks.
+
+def closure_resource(pin, state, actor_id, created_at):
+    if (state not in {"superseded", "revoked"} or not _hash(pin)
+            or (actor_id is not None and not _positive(actor_id)) or not _timestamp(created_at)):
+        raise ValueError("Invalid review closure audit.")
+    value = {"schema": 1, "approval_sha256": pin, "state": state,
+             "actor_id": actor_id, "created_at": created_at}
+    return CLOSE_PREFIX + state + ":" + digest(canonical(value))
+
+
+def verify_anchors(row, payload, anchors, closures):
+    """Verify an exact original review and ordered terminal transitions.
+
+    A legacy generic approval marker has no original digest. Historical closed
+    legacy receipts may lack closure events; never reconstruct them at startup.
+    New exact approvals must have a closure marker for a terminal receipt.
+    """
+    if (len(anchors) != 1 or anchors[0]["resource_id"] != row["source_id"]
+            or anchors[0]["actor_id"] != payload["reviewed_by"]):
+        raise ValueError("Review receipt audit anchor differs.")
+    resource = anchors[0]["resource_type"]
+    if resource == approval_resource(row["approval_sha256"]):
+        status = EXACT
+    elif resource == RESOURCE:
+        status = LEGACY
+    else:
+        raise ValueError("Original approval digest differs.")
+    if len(closures) > 2:
+        raise ValueError("Too many review closure events.")
+    states = []
+    for event in closures:
+        resource = event["resource_type"]
+        if event["resource_id"] != row["source_id"] or not isinstance(resource, str):
+            raise ValueError("Review closure membership differs.")
+        state = next((s for s in ("superseded", "revoked") if
+                      resource == closure_resource(row["approval_sha256"], s,
+                                                   event["actor_id"], event["created_at"])), None)
+        if state is None:
+            raise ValueError("Review closure digest differs.")
+        states.append(state)
+    allowed = {"approved": [()], "superseded": [("superseded",)],
+               "revoked": [("revoked",), ("superseded", "revoked")]}[row["state"]]
+    if tuple(states) not in allowed and not (status == LEGACY and not states):
+        raise ValueError("Review closure history differs from receipt state.")
+    return status
+
+
+def reconcile(receipts, sources, anchors, closures=(), *, require_current=True):
+    """Compare complete bounded receipt, source, approval and closure membership.
+
+    Full exact source-content checks remain at the matched/citation/dispatch
+    boundaries. A legacy active approval may be allowed by historical callers,
+    but recorded receipt and audit membership must always agree.
     """
     states = {row["id"]: row["status"] for row in sources}
     recorded = {}
+    by_approval, by_closure = {}, {}
+    for events, target in ((anchors, by_approval), (closures, by_closure)):
+        for event in events:
+            target.setdefault(event["resource_id"], []).append(event)
     for row in receipts:
         payload = verify(row)
         identifier = row["source_id"]
         if identifier in recorded or states.get(identifier) != row["state"]:
             raise ValueError("Receipt/source membership differs.")
+        verify_anchors(row, payload, by_approval.pop(identifier, []), by_closure.pop(identifier, []))
         recorded[identifier] = (row["state"], payload)
     if require_current and {i for i, state in states.items() if state == "approved"} != {
             i for i, (state, _) in recorded.items() if state == "approved"}:
         raise ValueError("An approved source has no recorded receipt.")
-    expected = {i: payload["reviewed_by"] for i, (_, payload) in recorded.items()}
-    for anchor in anchors:
-        identifier = anchor["resource_id"]
-        if identifier not in expected or expected[identifier] != anchor["actor_id"]:
-            raise ValueError("Receipt audit anchor differs.")
-        del expected[identifier]
-    if expected:
-        raise ValueError("Receipt audit anchor missing.")
+    if by_approval or by_closure:
+        raise ValueError("Orphan review audit membership.")
     return recorded
 
 

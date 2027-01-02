@@ -40,7 +40,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_entire_membership_requires_approved_rows_and_audit_anchor(self):
         row = receipt()
-        anchor = {"resource_id": 17, "actor_id": 4}
+        anchor = {"resource_id": 17, "actor_id": 4, "resource_type":"evidence_source"}
         reconcile([row], [source()], [anchor])
         for receipts, sources, anchors in (([row], [], [anchor]), ([], [source()], [anchor]),
                                             ([], [], [anchor]), ([row], [source()], []),
@@ -54,7 +54,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_historical_receipt_pins_closed_version_and_legacy_exception_preserves_anchors(self):
         closed = source(status="revoked")
-        anchor = {"resource_id":17,"actor_id":4}
+        anchor = {"resource_id":17,"actor_id":4,"resource_type":"evidence_source"}
         records = reconcile([receipt(closed,state="revoked")],[closed],[anchor],require_current=False)
         verify_historical_source(records[17],closed)
         for change in ({"snapshot_sha256":None},{"url":"https://example.org/alias"},
@@ -66,3 +66,24 @@ class ReceiptTests(unittest.TestCase):
             reconcile([], [source()], [anchor], require_current=False)
         with self.assertRaises(ValueError):
             reconcile([], [], [anchor], require_current=False)
+
+    def test_exact_audit_and_ordered_terminal_closure(self):
+        from pubmed import review_receipts as lineage
+        row = receipt()
+        anchor = {"resource_id":17,"actor_id":4,"resource_type":lineage.approval_resource(row["approval_sha256"])}
+        def closure(state, actor=4):
+            at = "2027-01-01T00:03:00+00:00"
+            return {"resource_id":17,"actor_id":actor,"created_at":at,
+                    "resource_type":lineage.closure_resource(row["approval_sha256"],state,actor,at)}
+        superseded, revoked = closure("superseded"), closure("revoked",None)
+        reconcile([row],[source()],[anchor])
+        reconcile([receipt(state="revoked")],[source(status="revoked")],[anchor],[superseded,revoked])
+        for closed, events in ((row,[revoked]), (receipt(state="revoked"),[]),
+                               (receipt(state="revoked"),[revoked,superseded]),
+                               (receipt(state="revoked"),[revoked,revoked]),
+                               (receipt(state="revoked"),[dict(revoked,actor_id=5)]),
+                               (receipt(state="revoked"),[dict(revoked,resource_id=18)])):
+            with self.subTest(state=closed["state"],events=events), self.assertRaises(ValueError):
+                reconcile([closed],[source(status=closed["state"])],[anchor],events)
+        with self.assertRaises(ValueError):
+            reconcile([],[],[],[revoked])

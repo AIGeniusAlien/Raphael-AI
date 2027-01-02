@@ -306,6 +306,7 @@ def install_dev_portal(app, engine, assessment_generator=None):
     from conversation_attachments import AttachmentLimit
     if not any(item.cls is AttachmentLimit for item in app.user_middleware):app.add_middleware(AttachmentLimit)
     router = APIRouter(prefix="/api/dev", tags=["synthetic development portal"])
+    from auth.role_capabilities import capabilities_for, has_capability
 
     from dev_security import RequestBudget
     request_budget=RequestBudget()
@@ -349,17 +350,18 @@ def install_dev_portal(app, engine, assessment_generator=None):
             return dict(row)
 
     def clinical_user(user=Depends(current_user)):
-        if user["role"] not in ("patient", "clinician"):
+        if not (has_capability(user["role"], "patient.self_chart")
+                or has_capability(user["role"], "clinician.assigned_chart")):
             raise HTTPException(403, "Clinical role required.")
         return user
 
     def administrator(user=Depends(current_user)):
-        if user["role"] != "org_admin":
+        if not has_capability(user["role"], "admin.manage_synthetic_accounts"):
             raise HTTPException(403, "Organization administrator role required.")
         return user
 
     def clinician(user=Depends(current_user)):
-        if user["role"] != "clinician":
+        if not has_capability(user["role"], "clinician.assigned_chart"):
             raise HTTPException(403, "Clinician role required.")
         return user
 
@@ -443,7 +445,8 @@ def install_dev_portal(app, engine, assessment_generator=None):
     @router.get("/session")
     def session(response: Response, user=Depends(current_user)):
         response.headers["Cache-Control"] = "no-store"
-        return user
+        return {**user, "capabilities": capabilities_for(user["role"]),
+                "capability_policy": "synthetic_development_v1"}
 
     @router.post("/logout")
     def logout(request: Request, response: Response, user=Depends(current_user)):

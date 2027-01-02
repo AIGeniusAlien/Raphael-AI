@@ -1,4 +1,4 @@
-# Requirements traceability matrix
+> 2027-01-02 acceptance-gate source binding candidate (ACCEPT-001/002, SAFE-024): [shared exact-source validation for full-system and physician readiness gates](JAN02_ACCEPTANCE_GATE_SOURCE_BINDING.md). Focused acceptance tests pass; fresh integrated CI required. No clinical or deployment authorization.\n\n# Requirements traceability matrix
 
 The master specification is a target, not a completion claim. IDs remain stable; append new IDs rather than renumbering. P0 = recovery/test-release gate, P1 = next platform work, P2 = later capability. `verified` is limited to the exact bounded description and tests named; `partial` means scaffolding or a narrower behavior exists; `missing` means no integrated implementation; `blocked` means a required prerequisite is unavailable; `untested` means code exists without validation. Mock results are not live or clinical validation.
 

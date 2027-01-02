@@ -17,6 +17,9 @@ def sample():
     }
     ci = {"source": "github_actions_api", "head_sha": SHA,
           "jobs": {job: "success" for job in CI_JOBS}}
+    ci["tested_shas"] = {job: SHA for job in CI_JOBS}
+    local["source_identity"] = {boundary: {"commit": SHA, "clean": True}
+                                 for boundary in ("start", "end")}
     return local, ci
 
 class FullSystemAcceptanceTests(unittest.TestCase):
@@ -74,6 +77,20 @@ class FullSystemAcceptanceTests(unittest.TestCase):
                 result = evaluate(invalid, ci, SHA)
                 self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(evaluate(local, ci, "not-a-commit")["status"], "BLOCKED")
+
+    def test_each_ci_job_must_bind_its_own_tested_sha(self):
+        local, ci = sample()
+        for job in CI_JOBS:
+            invalid = dict(ci, tested_shas=dict(ci["tested_shas"], **{job: "b" * 40}))
+            with self.subTest(job=job):
+                self.assertEqual(evaluate(local, invalid, SHA)["status"], "BLOCKED")
+
+    def test_unbound_legacy_local_report_is_not_accepted(self):
+        local, ci = sample()
+        local.pop("source_identity")
+        result = evaluate(local, ci, SHA)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertFalse(result["local_report_accepted"])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,10 @@ from scripts.physician_evaluation_gate import REQUIRED, evaluate
 
 def report():
     checks = [{"name": name, "status": "passed"} for name in REQUIRED]
-    return {"status": "passed", "checks": checks, "production_data_used": False, "clinical_validation": False}
+    return {"schema_version": 1, "status": "passed", "checks": checks,
+            "production_data_used": False, "clinical_validation": False,
+            "source_identity": {boundary: {"commit": "a" * 40, "clean": True}
+                                for boundary in ("start", "end")}}
 
 
 class PhysicianEvaluationGateTests(unittest.TestCase):
@@ -43,6 +46,16 @@ class PhysicianEvaluationGateTests(unittest.TestCase):
     def test_malformed_report_blocks(self):
         self.assertEqual(evaluate(None)["status"], "BLOCKED")
         self.assertEqual(evaluate({"checks": "not-a-list"})["status"], "BLOCKED")
+
+    def test_legacy_report_without_exact_source_identity_blocks(self):
+        source = report()
+        source.pop("source_identity")
+        self.assertEqual(evaluate(source)["status"], "BLOCKED")
+
+    def test_nonzero_execution_metadata_blocks_even_when_status_passed(self):
+        source = report()
+        source["checks"][0]["exit_code"] = 1
+        self.assertEqual(evaluate(source)["status"], "BLOCKED")
 
 
 if __name__ == "__main__":

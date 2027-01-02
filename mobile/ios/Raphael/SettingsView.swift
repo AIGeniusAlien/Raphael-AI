@@ -39,7 +39,11 @@ struct SettingsView: View {
                     Text("The account page provides profile, consent, sessions and web export. Requesting deletion review is not completed medical-record erasure; retention and identity review remain required.")
                         .font(.footnote)
                     }
-                    Button("Sign out and clear local session", role: .destructive) { confirmSignOut = true }.disabled(session.authenticating)
+                    Button("Sign out and clear local session", role: .destructive) {
+                        exportAction = nil
+                        confirmSignOut = true
+                    }.disabled(session.authenticating)
+                        .accessibilityIdentifier("native-request-sign-out")
                 }
                 if session.releasePolicy?.allowsMFA == true {
                 Section("Authenticator protection") {
@@ -105,21 +109,32 @@ struct SettingsView: View {
             }
             .navigationTitle("Privacy and settings")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done", action: dismiss).accessibilityIdentifier("native-settings-done") } }
-            .confirmationDialog(confirmSignOut ? "Sign out of this Raphael session?" : "Export sensitive record data?",
-                isPresented:Binding(get:{confirmSignOut || exportAction != nil},set:{if !$0 {confirmSignOut = false;exportAction = nil}}),titleVisibility:.visible) {
-                if confirmSignOut {
-                    Button("Sign out",role:.destructive) { confirmSignOut = false;dismiss();session.signOut() }
-                        .accessibilityIdentifier("native-confirm-sign-out")
-                } else if exportAction == "copy" {
+            // A fixed modal alert is independent of the export action sheet
+            // and its dynamic content/anchor. Logout still requires a second,
+            // explicit action. Cancel or interruption never revokes a session.
+            .alert("Sign out of this Raphael session?", isPresented:$confirmSignOut) {
+                Button("Sign out",role:.destructive) {
+                    guard scenePhase == .active, session.identity != nil, !session.authenticating else { return }
+                    confirmSignOut = false
+                    dismiss()
+                    session.signOut()
+                }.accessibilityIdentifier("native-confirm-sign-out")
+                Button("Cancel",role:.cancel) { confirmSignOut = false }
+            } message: {
+                Text("Unsaved edits will be lost. The app attempts server revocation and clears its local web session even if offline.")
+            }
+            .confirmationDialog("Export sensitive record data?",
+                isPresented:Binding(get:{exportAction != nil},set:{if !$0 {exportAction = nil}}),titleVisibility:.visible) {
+                if exportAction == "copy" {
                     Button("Copy JSON locally") { exportAction = nil;session.copyNativeExport() }
                         .accessibilityIdentifier("native-export-confirm-copy")
                 } else if exportAction == "share" {
                     Button("Open system share sheet") { exportAction = nil;session.beginNativeExportSharing() }
                         .accessibilityIdentifier("native-export-confirm-share")
                 }
-                Button("Cancel",role:.cancel) { confirmSignOut = false;exportAction = nil }
+                Button("Cancel",role:.cancel) { exportAction = nil }
             } message: {
-                Text(confirmSignOut ? "Unsaved edits will be lost. The app attempts server revocation and clears its local web session even if offline." : "This hands sensitive records to the device or a destination you choose. Copies cannot be recalled by logout or consent revocation. File bytes and unsigned drafts are excluded. Continue only on a protected device.")
+                Text("This hands sensitive records to the device or a destination you choose. Copies cannot be recalled by logout or consent revocation. File bytes and unsigned drafts are excluded. Continue only on a protected device.")
             }
             .sheet(item:Binding(get:{session.nativeExportTicket},set:{if $0 == nil {session.cancelNativeExport()}})) { ticket in
                 VStack(spacing:12) {
@@ -131,9 +146,12 @@ struct SettingsView: View {
                 }.padding().privacySensitive()
             }
             .sheet(isPresented:$showMFA) { NativeMFAView(session:session,dismiss:{showMFA = false}) }
-            .onDisappear { session.cancelNativeExport() }
+            .onDisappear { confirmSignOut = false;exportAction = nil;session.cancelNativeExport() }
             .onChange(of:scenePhase) { _,phase in
-                if phase != .active { exportAction = nil;session.cancelNativeExport() }
+                if phase != .active { confirmSignOut = false;exportAction = nil;session.cancelNativeExport() }
+            }
+            .onChange(of:session.identity) { _,identity in
+                if identity == nil { confirmSignOut = false;exportAction = nil }
             }
         }
     }

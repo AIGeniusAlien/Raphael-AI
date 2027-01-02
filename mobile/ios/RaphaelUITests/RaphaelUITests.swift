@@ -124,10 +124,27 @@ final class RaphaelUITests: XCTestCase {
         let ready = NSPredicate(format: "label BEGINSWITH %@", "Synthetic backend database ready.")
         expectation(for: ready, evaluatedWith: app.staticTexts["native-readiness-status"])
         waitForExpectations(timeout: 15)
-        app.buttons["Sign out and clear local session"].tap()
-        let confirmLogout = app.buttons["native-confirm-sign-out"]
-        XCTAssertTrue(confirmLogout.waitForExistence(timeout: 10))
-        confirmLogout.tap()
+        // The fixed system alert is scoped by its title, not a similarly
+        // named web workspace button. First cancel and prove the protected
+        // session is still active before requesting a fresh confirmation.
+        let requestLogout = app.buttons["native-request-sign-out"]
+        XCTAssertTrue(requestLogout.waitForExistence(timeout: 10))
+        requestLogout.tap()
+        let logoutAlert = app.alerts.firstMatch
+        XCTAssertTrue(logoutAlert.staticTexts["Sign out of this Raphael session?"].waitForExistence(timeout: 10),
+                      "Settings must present its dedicated native sign-out alert.")
+        logoutAlert.buttons["Cancel"].tap()
+        XCTAssertTrue(requestLogout.waitForExistence(timeout: 10))
+        let dismissed = expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: logoutAlert)
+        wait(for: [dismissed], timeout: 10)
+        app.buttons["native-settings-done"].tap()
+        XCTAssertTrue(app.staticTexts["Synthetic native approved note. No real clinical findings."].waitForExistence(timeout: 15),
+                      "Cancel must preserve the authorized patient workspace.")
+        tapNativeHeader(app.buttons["Privacy and session settings"])
+        XCTAssertTrue(requestLogout.waitForExistence(timeout: 10))
+        requestLogout.tap()
+        XCTAssertTrue(logoutAlert.staticTexts["Sign out of this Raphael session?"].waitForExistence(timeout: 10))
+        logoutAlert.buttons["Sign out"].tap()
         waitForNativeSessionClear(confirmedLogout: true)
         app.terminate(); app.launch()
         login("native-clinician", workspace: "Physician workspace")
@@ -723,12 +740,12 @@ final class ConsumerCandidateUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Account, records and feedback preview"].waitForExistence(timeout:10))
         XCTAssertFalse(app.buttons["native-mfa-manage"].exists)
         XCTAssertFalse(app.buttons["Account, export and deletion review"].exists)
-        let logout = app.buttons["Sign out and clear local session"]
+        let logout = app.buttons["native-request-sign-out"]
         XCTAssertTrue(logout.waitForExistence(timeout:10))
         logout.tap()
-        let confirmation = app.buttons["native-confirm-sign-out"]
-        XCTAssertTrue(confirmation.waitForExistence(timeout:10))
-        confirmation.tap()
+        let confirmation = app.alerts.firstMatch
+        XCTAssertTrue(confirmation.staticTexts["Sign out of this Raphael session?"].waitForExistence(timeout:10))
+        confirmation.buttons["Sign out"].tap()
         XCTAssertTrue(app.staticTexts["Welcome to Raphael"].waitForExistence(timeout:30))
         let idle = expectation(for:NSPredicate(format:"exists == false"),evaluatedWith:app.staticTexts["native-authentication-status"])
         wait(for:[idle],timeout:20)

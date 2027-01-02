@@ -16,6 +16,24 @@ class MobileSourceProjectTests(unittest.TestCase):
     def test_actual_xcode_targets_sources_resources_icons_and_privacy_are_consistent(self):
         result=project.audit(MOBILE/'ios');self.assertEqual(result['native_targets'],3);self.assertEqual(result['xcode_compile'],'NOT_RUN')
 
+    def test_native_logout_confirmation_is_separate_from_record_export(self):
+        # Source-only guard for a security-sensitive wiring regression; the
+        # actual native alert, cancellation and HTTPS revocation are XCTest gates.
+        settings=(MOBILE/'ios/Raphael/SettingsView.swift').read_text()
+        request=settings.split('Button("Sign out and clear local session"',1)[1].split('if session.releasePolicy?.allowsMFA',1)[0]
+        self.assertIn('confirmSignOut = true',request)
+        self.assertNotIn('session.signOut()',request)
+        alert=settings.split('.alert("Sign out of this Raphael session?", isPresented:$confirmSignOut)',1)[1].split('.confirmationDialog("Export sensitive record data?"',1)[0]
+        self.assertIn('session.signOut()',alert)
+        self.assertIn('session.identity != nil',alert)
+        self.assertIn('Button("Cancel",role:.cancel) { confirmSignOut = false }',alert)
+        export=settings.split('.confirmationDialog("Export sensitive record data?"',1)[1].split('.sheet(item:',1)[0]
+        self.assertNotIn('confirmSignOut',export)
+        self.assertNotIn('session.signOut()',export)
+        self.assertIn('session.copyNativeExport()',export)
+        self.assertIn('session.beginNativeExportSharing()',export)
+        self.assertIn('if phase != .active { confirmSignOut = false;exportAction = nil;',settings)
+
     def test_dangling_project_reference_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             copy=Path(directory)/'mobile';shutil.copytree(MOBILE,copy,ignore=shutil.ignore_patterns('__pycache__'))

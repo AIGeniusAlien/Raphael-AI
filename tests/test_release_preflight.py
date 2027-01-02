@@ -17,13 +17,15 @@ def fixtures():
         "source_identity": {boundary: {"commit": SHA, "clean": True}
                             for boundary in ("start", "end")},
         "clinical_validation": False, "production_data_used": False,
-        "checks": [{"name": name, "status": "passed"} for name in REQUIRED_CHECKS]
+        "checks": [{"name": name, "status": "passed", "exit_code": 0, "timeout": False,
+                    "counts": {"tests": 1}} for name in REQUIRED_CHECKS]
         + [{"name": "ios-native", "status": "skipped"},
            {"name": "dependency-advisory-audit", "status": "skipped"}],
     }
     ci = {"source": "github_actions_api", "head_sha": SHA,
           "jobs": {name: "success" for name in (
               "regression", "ios-simulator", "dependency-audit", "engineering-watch")}}
+    ci["tested_shas"] = {name: SHA for name in ci["jobs"]}
     environment = {
         "RAPHAEL_DEV_PORTAL": "1",
         "RAPHAEL_DEV_SYNTHETIC_ONLY": "1",
@@ -55,6 +57,8 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
             (SHA, dict(ci, jobs=dict(ci["jobs"], regression="failure"))),
             (SHA, dict(ci, jobs={"regression": "success"})),
             ("bad", ci),
+            (SHA, dict(ci, tested_shas=None)),
+            (SHA, dict(ci, tested_shas=dict(ci["tested_shas"], regression=OTHER_SHA))),
         ]
         for tested_sha, evidence in invalid:
             with self.subTest(tested_sha=tested_sha, evidence=evidence):
@@ -85,6 +89,10 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
         cases = [
             None,
             dict(local, status="failed"),
+            dict(local, schema_version=True),
+            dict(local, checks=local["checks"] + [{"name":"extra", "status":"failed"}]),
+            dict(local, checks=[dict(item, exit_code=1, timeout=True) if item["name"]=="chromium" else item for item in local["checks"]]),
+            dict(local, checks=[dict(item, counts={"tests":14,"skipped":14}) if item["name"]=="chromium" else item for item in local["checks"]]),
             dict(local, clinical_validation=True),
             dict(local, production_data_used=True),
             dict(local, checks=local["checks"][:-3]),
@@ -101,6 +109,8 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
 
     def test_restricted_synthetic_environment_and_operator_pause_are_required(self):
         local, ci, env = fixtures()
+        self.assertEqual(check_candidate(local, commit=SHA, verified_commit=SHA,
+            environment=dict(env,RAPHAEL_RELEASE_PAUSE_FILE=""),ci_evidence=ci)["status"], "BLOCKED")
         for key in env:
             with self.subTest(key=key):
                 invalid = dict(env)

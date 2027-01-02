@@ -43,9 +43,9 @@ def check_candidate(verification, *, commit, verified_commit, environment, ci_ev
         checks[name] = environment.get(name) == expected
         if not checks[name]:
             blockers.append("incorrect_" + name.lower())
-    if environment.get("RAPHAEL_RELEASE_PAUSE_FILE") is None:
+    if not isinstance(environment.get("RAPHAEL_RELEASE_PAUSE_FILE"), str) or not environment["RAPHAEL_RELEASE_PAUSE_FILE"].strip():
         blockers.append("operator_pause_not_configured")
-    if not isinstance(verification, dict) or verification.get("schema_version") != 1:
+    if not isinstance(verification, dict) or type(verification.get("schema_version")) is not int or verification.get("schema_version") != 1:
         blockers.append("invalid_verification_report")
         entries = []
     else:
@@ -76,6 +76,17 @@ def check_candidate(verification, *, commit, verified_commit, environment, ci_ev
         if label in observed:
             blockers.append("duplicate_check")
         observed[label] = entry.get("status")
+        if entry.get("status") not in ("passed", "skipped"):
+            blockers.append("verification_contains_failed_or_invalid_check")
+        if label in REQUIRED_CHECKS and (type(entry.get("exit_code")) is not int
+                or entry["exit_code"] != 0 or entry.get("timeout") is not False):
+            blockers.append("invalid_execution_" + label.replace("-", "_"))
+        if label in ("python", "frontend", "chromium", "mobile-tests"):
+            counts = entry.get("counts")
+            if (not isinstance(counts, dict) or type(counts.get("tests")) is not int
+                    or type(counts.get("skipped", 0)) is not int
+                    or not 0 <= counts.get("skipped", 0) < counts["tests"]):
+                blockers.append("no_executed_tests_" + label.replace("-", "_"))
     for name in REQUIRED_CHECKS:
         checks[name] = observed.get(name) == "passed"
         if not checks[name]:
@@ -89,11 +100,14 @@ def check_candidate(verification, *, commit, verified_commit, environment, ci_ev
         and ci_evidence.get("head_sha") == commit
         and isinstance(ci_evidence.get("jobs"), dict)
         and set(ci_evidence["jobs"]) == set(ci_jobs)
+        and isinstance(ci_evidence.get("tested_shas"), dict)
+        and set(ci_evidence["tested_shas"]) == set(ci_jobs)
     )
     if not valid_ci:
         blockers.append("missing_or_mismatched_ci_evidence")
     for job in ci_jobs:
-        passed = valid_ci and ci_evidence["jobs"].get(job) == "success"
+        passed = (valid_ci and ci_evidence["jobs"].get(job) == "success"
+                  and ci_evidence["tested_shas"].get(job) == commit)
         checks["ci_" + job.replace("-", "_")] = bool(passed)
         if not passed:
             blockers.append("ci_" + job.replace("-", "_") + "_not_passing")

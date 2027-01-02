@@ -883,8 +883,8 @@ test('individual source intake diagnostics distinguish pinned, legacy and damage
   for(const [audit,history,notice,blocked] of [
     ['exact_intake_audit_recorded','consistent','Exact local source intake audit recorded',false],
     ['legacy_intake_unpinned','consistent','Legacy intake lacks exact original audit binding',false],
-    ['integrity_review_required','integrity_review_required','Stored source intake audit requires integrity review',true],
-    ['exact_intake_audit_recorded','integrity_review_required','Stored source intake audit requires integrity review',true],
+    ['integrity_review_required','integrity_review_required','Stored source intake or withdrawal audit requires integrity review',true],
+    ['exact_intake_audit_recorded','integrity_review_required','Stored source intake or withdrawal audit requires integrity review',true],
   ]){
     const source={...concernSource,id:62,status:'pending',discovery_provenance:null,safety_hold:null,
       intake_audit_status:audit,intake_history_status:history};

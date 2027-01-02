@@ -149,6 +149,19 @@ class KnowledgeTests(unittest.TestCase):
                 r = self.client.post("/api/dev/knowledge/sources", json=dict(valid, **change))
                 self.assertEqual(r.status_code, 422, r.text)
 
+    def test_proprietary_beam_domains_are_rejected_before_persistence(self):
+        source = self.source()
+        valid = {k: source[k] for k in ("title", "url", "content", "license_declaration", "permission_attested", "org", "tier")}
+        for host in ("beamtx.com", "www.beamtx.com", "research.beamtherapeutics.com"):
+            with self.subTest(host=host):
+                response = self.client.post(
+                    "/api/dev/knowledge/sources",
+                    json={**valid, "url": f"https://{host}/authorized-looking-fixture"},
+                )
+                self.assertEqual(response.status_code, 422, response.text)
+        with self.engine.connect() as connection:
+            self.assertEqual(connection.execute(text("SELECT count(*) FROM dev_evidence_sources")).scalar(), 1)
+
     def test_fts_sanitization_chunking_and_repeatable_schema(self):
         source = self.source(content=("Synthetic calibrator violet measure. " * 120))
         self.approve(source["id"])

@@ -150,6 +150,12 @@ def _url(value):
     except ValueError:
         raise ValueError("Invalid source URL port.")
     host = (parsed.hostname or "").lower().rstrip(".")
+    # Raphael development never ingests proprietary Beam material. Keep this
+    # boundary at the URL validator so manual and packet intake fail closed
+    # before any excerpt is persisted or indexed.
+    blocked_proprietary_hosts = {"beamtx.com", "beamtherapeutics.com"}
+    if host in blocked_proprietary_hosts or any(host.endswith("." + blocked) for blocked in blocked_proprietary_hosts):
+        raise ValueError("Proprietary Beam Therapeutics sources are not authorized for Raphael ingestion.")
     if parsed.scheme != "https" or parsed.username is not None or parsed.password is not None or port not in (None, 443):
         raise ValueError("Use a public HTTPS source URL without credentials or custom ports.")
     try:

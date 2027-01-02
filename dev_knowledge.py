@@ -587,6 +587,7 @@ def _source_json(c, source, include_body=True):
         "body", "snapshot_json", "snapshot_sha256", "last_observed_at", "last_observation_outcome",
         "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
     provenance = _provenance(source)
+    result["authorization_class"] = _authorization_class(source)
     result["discovery_provenance"] = provenance
     result["metadata_monitor"] = _checked_monitor_state(c, source, provenance)
     if include_body:
@@ -596,6 +597,12 @@ def _source_json(c, source, include_body=True):
     result["verification_notice"] = "Permission and content are clinician attestations, not independent legal or clinical verification."
     return result
 
+
+def _authorization_class(source):
+    """Describe the bounded intake basis without implying clinical authority."""
+    registered = {"pubmed", "clinvar", "clinicaltrials"}
+    return "authorized_registry_hostname" if str(source.get("source_type", "")).lower() in registered \
+        else "manual_permission_attestation"
 
 def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]
@@ -685,6 +692,7 @@ def search_evidence(engine, tenant, query, top_k=12, *, include_discovery_proven
             "reviewed_by": row["reviewed_by_username"], "reviewed_at": row["reviewed_at"],
             "source_age_days": age, "freshness_status": "date_unknown" if age is None else "older_than_two_years" if age > 730 else "dated_within_two_years",
             "review_status": "clinician_reviewed_not_independently_verified",
+            "authorization_class": _authorization_class(row),
             **({"discovery_provenance": provenance, "metadata_monitor": metadata_monitor} if include_discovery_provenance else {}),
             "citation_path": f"/api/dev/knowledge/citations/{row['chunk_id']}",
         })

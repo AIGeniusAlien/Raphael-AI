@@ -631,6 +631,29 @@ test('integrity-blocked terminology shows no coverage or review action for corru
   assert.ok(!rows.includes('Read bound source'));
 });
 
+test('legacy terminology audit is visibly unpinned and re-review requires exact confirmation',async()=>{
+  const term={id:43,source_id:3,source_version_sha256:'1'.repeat(64),content_sha256:'2'.repeat(64),
+    canonical:'Synthetic calibration',aliases:['fixture'],specialty:'Synthetic',kind:'test',status:'reviewed',
+    active_for_search:false,integrity_status:'verified_payload_only',review_lineage_status:'legacy_unpinned'};
+  const c=controller(false,(path,options)=>{
+    assert.equal(path,'/api/dev/knowledge/terms/43/review');
+    assert.deepEqual(JSON.parse(options.body),{content_sha256:term.content_sha256,source_version_sha256:term.source_version_sha256,content_reviewed:true});
+    return {status:200,data:{...term,review_lineage_status:'exact_review_audit'}};
+  },[],()=>({status:200,data:inventory}),
+    {list:{terms:[term],integrity_status:'integrity_review_required',history_integrity_status:'verified'},coverage:{facets:[],integrity_status:'integrity_review_required'}});
+  await turn();await turn();
+  const rows=c.elements.get('terms');
+  assert.ok(texts(rows).some(t=>t.includes('Legacy review lacks exact audit binding')));
+  const review=descendant(rows,el=>el.textContent==='Re-review legacy mapping');
+  assert.ok(review);
+  assert.ok(!texts(rows).includes('Review term mapping'));
+  review.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,0);
+  descendant(rows,el=>el.tag==='input').checked=true;
+  review.listeners.click();await turn();
+  assert.equal(c.calls.filter(call=>call.options.method==='POST').length,1);
+});
+
 function fillPacketExcerpt(c,n,{bound=false}={}) {
   const set=(id,value)=>{c.elements.get(id).value=value;};
   if(!bound){set('title','Synthetic packet '+n);set('url','https://example.org/packet-'+n);}

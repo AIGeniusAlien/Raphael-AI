@@ -350,17 +350,18 @@ def install_dev_portal(app, engine, assessment_generator=None):
             return dict(row)
 
     def clinical_user(user=Depends(current_user)):
-        if user["role"] not in ("patient", "clinician"):
+        if not (has_capability(user["role"], "patient.self_chart")
+                or has_capability(user["role"], "clinician.assigned_chart")):
             raise HTTPException(403, "Clinical role required.")
         return user
 
     def administrator(user=Depends(current_user)):
-        if user["role"] != "org_admin":
+        if not has_capability(user["role"], "admin.manage_synthetic_accounts"):
             raise HTTPException(403, "Organization administrator role required.")
         return user
 
     def clinician(user=Depends(current_user)):
-        if user["role"] != "clinician":
+        if not has_capability(user["role"], "clinician.assigned_chart"):
             raise HTTPException(403, "Clinician role required.")
         return user
 

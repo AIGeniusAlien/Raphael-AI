@@ -19,11 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Record exact checked-out source
         run: |
           tested_sha="$(git rev-parse HEAD)"
-          test "$tested_sha" = "$GITHUB_SHA"
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$tested_sha" = "$expected_sha"
           echo "::notice title=Raphael tested SHA::$tested_sha"
       - uses: actions/setup-python@v5
         with:
@@ -42,10 +44,13 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Record exact checked-out source
         run: |
           tested_sha="$(git rev-parse HEAD)"
-          test "$tested_sha" = "$GITHUB_SHA"
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$tested_sha" = "$expected_sha"
           echo "::notice title=Raphael tested SHA::$tested_sha"
       - uses: actions/setup-python@v5
         with:
@@ -61,7 +66,8 @@ jobs:
       - name: All isolated checks
         run: |
           export CHROMIUM_EXECUTABLE="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
-          python -m dev_verify --all --require-browser --require-clean-source --expected-source "$GITHUB_SHA" --output verification-results
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          python -m dev_verify --all --require-browser --require-clean-source --expected-source "$expected_sha" --output verification-results
       - name: Publish bounded verification counts
         if: always()
         run: |
@@ -95,10 +101,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Record exact checked-out source
         run: |
           tested_sha="$(git rev-parse HEAD)"
-          test "$tested_sha" = "$GITHUB_SHA"
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$tested_sha" = "$expected_sha"
           echo "::notice title=Raphael tested SHA::$tested_sha"
       - uses: actions/setup-python@v5
         with:
@@ -133,10 +142,13 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Record exact checked-out source
         run: |
           tested_sha="$(git rev-parse HEAD)"
-          test "$tested_sha" = "$GITHUB_SHA"
+          expected_sha="${{ github.event.pull_request.head.sha || github.sha }}"
+          test "$tested_sha" = "$expected_sha"
           echo "::notice title=Raphael tested SHA::$tested_sha"
       - uses: actions/setup-python@v5
         with:

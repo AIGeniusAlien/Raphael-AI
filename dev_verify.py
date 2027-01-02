@@ -24,6 +24,29 @@ def isolated_environment(source=None):
     env.update(PYTHONDONTWRITEBYTECODE='1',RAPHAEL_VERIFY_CLAIMS='0',HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1')
     return env
 
+def source_snapshot(root=ROOT):
+    """Observe the checked-out commit and visible changes without exposing paths.
+
+    Ignored files and edits restored between the observations are not attested.
+    A missing Git checkout must not be treated as exact-source release evidence.
+    """
+    env={key:value for key,value in os.environ.items() if not key.startswith('GIT_')}
+    try:
+        def git(*args):
+            return subprocess.check_output(['git','-c','core.fsmonitor=false',*args],cwd=root,env=env,
+                                           stderr=subprocess.DEVNULL,timeout=15)
+        if Path(os.fsdecode(git('rev-parse','--show-toplevel')).strip()).resolve()!=Path(root).resolve():
+            raise ValueError('not repository root')
+        commit=git('rev-parse','--verify','HEAD').decode('ascii').strip()
+        if not re.fullmatch(r'[0-9a-f]{40}',commit):raise ValueError('invalid HEAD')
+        clean=not git('status','--porcelain=v1','--untracked-files=all','--ignore-submodules=none')
+        # Avoid accepting a checkout that changed while the status was sampled.
+        if git('rev-parse','--verify','HEAD').decode('ascii').strip()!=commit:
+            raise ValueError('HEAD changed during observation')
+        return {'commit':commit,'clean':clean}
+    except (OSError,subprocess.SubprocessError,ValueError):
+        return {'commit':None,'clean':False}
+
 def counts(output):
     result={}
     unit=re.search(r'Ran (\d+) tests?',output)
@@ -59,6 +82,7 @@ def main(argv=None):
     parser.add_argument('--require-browser',action='store_true')
     parser.add_argument('--output',type=Path,help='New or existing results directory outside patient databases.')
     args=parser.parse_args(argv)
+    source_start=source_snapshot()
     directory=(args.output or Path(tempfile.mkdtemp(prefix='raphael-verification-'))).resolve();directory.mkdir(parents=True,exist_ok=True)
     env=isolated_environment();checks=[]
     env['RAPHAEL_VISUAL_OUTPUT']=str(directory/'browser-screenshots')
@@ -90,7 +114,7 @@ def main(argv=None):
                 checks.append(execute('live-services',[sys.executable,'-m','scripts.verify_live_medical','--live','--output',str(directory/'live-result.json')],live_env,directory,300))
     else:checks.append(dict(name='live-services',status='skipped',reason='Requires explicit --live;no provider credentials transmitted. Historical live evidence is not rerun evidence.'))
     checks.append(dict(name='dependency-advisory-audit',status='skipped',reason='Separate CI pip-audit gate queries advisory databases;no fresh audit implied by local tests.'))
-    report=dict(schema_version=1,generated_at=datetime.now(timezone.utc).isoformat(),platform=platform.system(),python=platform.python_version(),status='failed' if any(c['status']=='failed' for c in checks) else 'passed',checks=checks,clinical_validation=False,production_data_used=False)
+    report=dict(schema_version=1,source_identity={'start':source_start,'end':source_snapshot()},generated_at=datetime.now(timezone.utc).isoformat(),platform=platform.system(),python=platform.python_version(),status='failed' if any(c['status']=='failed' for c in checks) else 'passed',checks=checks,clinical_validation=False,production_data_used=False)
     (directory/'results.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     print(json.dumps({'status':report['status'],'passed':sum(c['status']=='passed' for c in checks),'failed':sum(c['status']=='failed' for c in checks),'skipped':sum(c['status']=='skipped' for c in checks),'report':str(directory/'results.json')}))
     return int(report['status']=='failed')

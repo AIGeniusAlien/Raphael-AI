@@ -49,6 +49,16 @@ def check_candidate(verification, *, commit, verified_commit, environment, ci_ev
         blockers.append("invalid_verification_report")
         entries = []
     else:
+        identity = verification.get("source_identity")
+        if not isinstance(identity, dict):
+            blockers.append("verification_source_identity_missing")
+        else:
+            for boundary in ("start", "end"):
+                observed_source = identity.get(boundary)
+                if (not isinstance(observed_source, dict)
+                        or observed_source.get("commit") != commit
+                        or observed_source.get("clean") is not True):
+                    blockers.append("verification_source_" + boundary + "_not_clean_or_mismatched")
         entries = verification.get("checks")
         if not isinstance(entries, list):
             entries = []
@@ -111,7 +121,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verification-report", type=Path, required=True)
     parser.add_argument("--commit", required=True, help="Full 40-character tested source commit SHA")
-    parser.add_argument("--verified-commit", required=True, help="Full commit SHA recorded for the verification artifact")
+    parser.add_argument("--verified-commit", required=True, help="Full commit SHA recorded in the verification artifact; must match both observations")
     parser.add_argument("--ci-evidence", type=Path, required=True,
                         help="Separate reviewed GitHub Actions API job summary bound to tested SHA")
     parser.add_argument("--output", type=Path)

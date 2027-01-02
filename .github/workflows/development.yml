@@ -56,13 +56,18 @@ jobs:
         if: always()
         run: |
           python - <<'PYCOUNT'
-          import json
+          import json, re
           from pathlib import Path
           path=Path('verification-results/results.json')
           report=json.loads(path.read_text()) if path.is_file() else {}
           names={'python','frontend','chromium','mobile-structure','mobile-tests','traceability','platform-acceptance','protected-runtime','safety-evaluation','ios-native','live-services','dependency-advisory-audit'}
           checks=[{'name':c['name'],'status':c['status'],'counts':{k:v for k,v in c.get('counts',{}).items() if k in {'tests','pass','fail','skipped'} and type(v) is int and v>=0}} for c in report.get('checks',[]) if c.get('name') in names and c.get('status') in {'passed','failed','skipped'}]
-          print('::notice title=Raphael verification summary::'+json.dumps({'source':'dev_verify','status':report.get('status','unavailable'),'checks':checks,'clinical_validation':False,'production_data_used':False}))
+          identity={}
+          for boundary in ('start','end'):
+              observed=report.get('source_identity',{}).get(boundary,{})
+              sha=observed.get('commit')
+              identity[boundary]={'commit':sha if isinstance(sha,str) and re.fullmatch(r'[0-9a-f]{40}',sha) else None,'clean':observed.get('clean') is True}
+          print('::notice title=Raphael verification summary::'+json.dumps({'source':'dev_verify','source_identity':identity,'status':report.get('status','unavailable'),'checks':checks,'clinical_validation':False,'production_data_used':False}))
           PYCOUNT
       - name: Publish regression failure diagnostics
         if: failure()

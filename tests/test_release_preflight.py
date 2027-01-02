@@ -14,6 +14,8 @@ OTHER_SHA = "b" * 40
 def fixtures():
     local = {
         "schema_version": 1, "status": "passed",
+        "source_identity": {boundary: {"commit": SHA, "clean": True}
+                            for boundary in ("start", "end")},
         "clinical_validation": False, "production_data_used": False,
         "checks": [{"name": name, "status": "passed"} for name in REQUIRED_CHECKS]
         + [{"name": "ios-native", "status": "skipped"},
@@ -59,6 +61,24 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
                 report = check_candidate(local, commit=SHA, verified_commit=tested_sha,
                                          environment=env, ci_evidence=evidence)
                 self.assertEqual(report["status"], "BLOCKED")
+
+    def test_report_itself_must_bind_to_clean_exact_source_at_both_boundaries(self):
+        local, ci, env = fixtures()
+        clean = {"commit": SHA, "clean": True}
+        cases = [None, {}, {"start": clean},
+                 {"start": clean, "end": {"commit": OTHER_SHA, "clean": True}},
+                 {"start": {"commit": OTHER_SHA, "clean": True}, "end": clean},
+                 {"start": {"commit": SHA, "clean": False}, "end": clean},
+                 {"start": clean, "end": {"commit": SHA, "clean": 1}},
+                 {"start": clean, "end": {"commit": None, "clean": False}}]
+        for identity in cases:
+            with self.subTest(identity=identity):
+                candidate = dict(local, source_identity=identity)
+                result = check_candidate(candidate, commit=SHA, verified_commit=SHA,
+                                         environment=env, ci_evidence=ci)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertTrue(any(b.startswith("verification_source_")
+                                    for b in result["blockers"]))
 
     def test_missing_skipped_duplicate_or_failed_local_checks_are_blocked(self):
         local, ci, env = fixtures()

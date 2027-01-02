@@ -72,6 +72,7 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(results[0]["score"], 1.0)
         self.assertEqual(results[0]["score_kind"], "lexical_query_term_coverage")
         self.assertEqual(results[0]["retrieval_method"], "sqlite_fts5_lexical")
+        self.assertEqual(results[0]["authorization_class"], "manual_permission_attestation")
         self.assertIn("not_independently_verified", results[0]["review_status"])
 
     def test_registered_source_types_cannot_claim_an_unrelated_host(self):
@@ -93,6 +94,7 @@ class KnowledgeTests(unittest.TestCase):
         source = self.source(source_type="pubmed", url="https://pubmed.ncbi.nlm.nih.gov/123/")
         self.assertEqual(source["status"], "pending")
         self.assertEqual(source["source_type"], "pubmed")
+        self.assertEqual(source["authorization_class"], "authorized_registry_hostname")
 
     def test_citation_resolves_exact_stored_excerpt_url_hash_and_reviewer(self):
         source = self.source()

@@ -66,6 +66,8 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(self.search(), [])
         reviewed = self.approve(source["id"])
         self.assertEqual(reviewed["review_status"], "clinician_reviewed")
+        self.assertEqual(reviewed["review_scope"]["content"], "clinician_attested")
+        self.assertEqual(reviewed["review_scope"]["provenance"], "not_applicable_for_manual_excerpt")
         self.assertEqual(reviewed["reviewed_by_username"], "clinician")
         results = self.search()
         self.assertEqual(len(results), 1)
@@ -95,6 +97,8 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(source["status"], "pending")
         self.assertEqual(source["source_type"], "pubmed")
         self.assertEqual(source["authorization_class"], "authorized_registry_hostname")
+        self.assertEqual(source["review_scope"]["content"], "pending")
+        self.assertEqual(source["review_scope"]["provenance"], "not_recorded")
 
     def test_citation_resolves_exact_stored_excerpt_url_hash_and_reviewer(self):
         source = self.source()

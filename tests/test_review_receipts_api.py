@@ -88,6 +88,33 @@ class ReviewReceiptAPITests(unittest.TestCase):
         self.assertEqual(self.search(), [])
         self.assertEqual(self.client.get(hit["citation_path"]).status_code, 404)
 
+    def test_review_scope_requires_current_exact_receipt_and_audit(self):
+        source = self.linked("pubmed", "genomic_medicine", "123")
+        path = f"{ROOT}/sources/{source['id']}"
+        self.assertEqual(source["review_scope"], {
+            "content": "clinician_attested", "provenance": "exact_discovery_snapshot_reviewed"})
+        self.mutate("DELETE FROM dev_evidence_review_receipts WHERE source_id=:i", i=source["id"])
+        detail = self.client.get(path)
+        detail.raise_for_status()
+        self.assertEqual(detail.json()["review_scope"], {
+            "content": "integrity_review_required", "provenance": "integrity_review_required"})
+        listed = self.client.get(ROOT+"/sources").json()
+        self.assertEqual(next(s for s in listed if s["id"] == source["id"])["review_scope"],
+                         detail.json()["review_scope"])
+        self.blocked()
+
+    def test_review_scope_does_not_label_revoked_or_legacy_approval_as_reviewed(self):
+        source = self.linked("clinicaltrials", "gene_therapy", "NCT00000001")
+        path = f"{ROOT}/sources/{source['id']}"
+        self.mutate("UPDATE dev_audit SET resource_type=:r WHERE event=:e AND resource_id=:i",
+                    r=review_receipts.RESOURCE, e=review_receipts.EVENT, i=source["id"])
+        detail = self.client.get(path)
+        detail.raise_for_status()
+        self.assertEqual(detail.json()["review_scope"]["provenance"], "explicit_review_required")
+        self.client.post(path+"/revoke", json={}).raise_for_status()
+        self.assertEqual(self.client.get(path).json()["review_scope"], {
+            "content": "revoked", "provenance": "revoked"})
+
     def test_rehashed_discovery_topic_and_chunk_cannot_reuse_prior_review(self):
         source = self.linked("pubmed", "genomic_medicine", "123")
         with self.engine.begin() as c:

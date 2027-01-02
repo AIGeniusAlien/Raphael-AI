@@ -2,6 +2,7 @@
 import hashlib
 import json
 import uuid
+from contextlib import contextmanager
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from fastapi import APIRouter,Depends,HTTPException,Request,Response
@@ -29,6 +30,23 @@ def session_id(value):return str(uuid.uuid5(uuid.NAMESPACE_URL,'raphael-session-
 def session_active(c,request,user):
     token=request.cookies.get(COOKIE_NAME,'')
     return bool(token and c.execute(text('SELECT 1 FROM dev_sessions s JOIN dev_users u ON u.id=s.user_id WHERE s.token_hash=:h AND s.user_id=:u AND s.expires_at>:at AND u.active=1 AND u.tenant=:t AND u.role=:r'),{'t':user['tenant'],'r':user['role'],'h':hashlib.sha256(token.encode()).hexdigest(),'u':user['id'],'at':now()}).scalar())
+@contextmanager
+def exact_session_transaction(engine, request, user):
+    """Fence a local SQLite read/write against the exact authenticated session.
+
+    The write lock serializes authorization with the durable operation. Check
+    again before return/commit because a session can expire while work runs.
+    An HTTP error rolls the entire transaction back, including its audit.
+    """
+    with engine.begin() as c:
+        c.exec_driver_sql("BEGIN IMMEDIATE")
+        if not session_active(c, request, user):
+            raise HTTPException(401, "Session revoked.")
+        yield c
+        if not session_active(c, request, user):
+            raise HTTPException(401, "Session revoked.")
+
+
 def init_account_schema(engine):
     _require_synthetic(engine)
     with engine.begin() as c:

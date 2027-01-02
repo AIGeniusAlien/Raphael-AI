@@ -7,7 +7,7 @@ import json
 import re
 from typing import Literal
 from contextlib import nullcontext
-from fastapi import APIRouter,Depends,HTTPException
+from fastapi import APIRouter,Depends,HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field,StrictBool,field_validator
 from sqlalchemy import text
 from database import execute_sqlite_script
@@ -158,27 +158,27 @@ def install_terms(app,ctx):
                     "integrity_status":"integrity_review_required", "independently_clinically_validated":False}
         return dict(row,aliases=aliases,integrity_status="verified_payload_only",independently_clinically_validated=False)
     @router.get('')
-    def listing(user=Depends(ctx.clinician)):
-        with ctx.engine.begin() as c:
-            c.exec_driver_sql('BEGIN IMMEDIATE')
+    def listing(request: Request,user=Depends(ctx.clinician)):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(ctx.engine, request, user) as c:
             rows=c.execute(text('SELECT * FROM dev_medical_terms WHERE tenant=:tenant ORDER BY id DESC LIMIT 200'),{'tenant':user['tenant']}).mappings().all()
             eligible,integrity,affected=verified_active_rows(c,user['tenant'])
             active={r['id'] for r in eligible}
             ctx.audit(c,user,'list_medical_terms','medical_term')
             return {'terms':[dict(output(r),active_for_search=r['id'] in active, bound_source_review_required=r['id']==affected) for r in rows],'list_limit':200,'integrity_status':integrity,'first_blocking_mapping_id':affected,'notice':NOTICE}
     @router.get('/coverage')
-    def coverage(user=Depends(ctx.clinician)):
-        with ctx.engine.begin() as c:
-            c.exec_driver_sql('BEGIN IMMEDIATE')
+    def coverage(request: Request,user=Depends(ctx.clinician)):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(ctx.engine, request, user) as c:
             rows,integrity,affected=verified_active_rows(c,user['tenant']);groups={}
             for row in rows[:2000]:groups.setdefault(row['specialty'],[]).append(row)
             ctx.audit(c,user,'review_terminology_coverage','medical_term')
             return {'facets':[{'specialty':name,'active_terms':len(items),'source_versions':len({r['source_version_sha256'] for r in items}),'clinical_validation':False} for name,items in sorted(groups.items())],'truncated':integrity=='coverage_budget_exceeded','integrity_status':integrity,'first_blocking_mapping_id':affected,'comprehensive_specialty_coverage':False,'notice':NOTICE}
     @router.post('')
-    def create(body:TermIn,user=Depends(ctx.clinician)):
+    def create(body:TermIn,request: Request,user=Depends(ctx.clinician)):
         values=body.model_dump();digest=term_digest(values)
-        with ctx.engine.begin() as c:
-            c.exec_driver_sql('BEGIN IMMEDIATE')
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(ctx.engine, request, user) as c:
             source_text,_=checked_source(c,user['tenant'],body.source_id,body.source_version_sha256)
             if not canonical_in_source(body.canonical,source_text):raise HTTPException(422,'Canonical phrase must occur in the approved source text.')
             existing=c.execute(text('SELECT * FROM dev_medical_terms WHERE tenant=:tenant AND content_sha256=:digest'),{'tenant':user['tenant'],'digest':digest}).mappings().first()
@@ -189,9 +189,10 @@ def install_terms(app,ctx):
             identifier=c.execute(text("INSERT INTO dev_medical_terms(tenant,source_id,source_version_sha256,canonical,aliases,specialty,kind,content_sha256,status,created_by,created_at) VALUES (:tenant,:source_id,:source_version_sha256,:canonical,:aliases,:specialty,:kind,:digest,'pending',:uid,:at)"),values).lastrowid
             ctx.audit(c,user,'create_medical_term','medical_term',identifier)
             return dict(output(get_term(c,identifier,user)),deduplicated=False)
-    def transition(identifier,body,user,target):
-        with ctx.engine.begin() as c:
-            c.exec_driver_sql('BEGIN IMMEDIATE');row=get_term(c,identifier,user)
+    def transition(identifier,body,request,user,target):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(ctx.engine, request, user) as c:
+            row=get_term(c,identifier,user)
             if not body.content_reviewed or row['content_sha256']!=body.content_sha256 or row['source_version_sha256']!=body.source_version_sha256:raise HTTPException(409,'Explicit review of this exact term and source version required.')
             if target=='reviewed':
                 if row['status']!='pending':raise HTTPException(409,'Only pending terms on current approved sources can be reviewed;create a new immutable mapping for corrections.')
@@ -203,7 +204,7 @@ def install_terms(app,ctx):
             ctx.audit(c,user,'review_medical_term' if target=='reviewed' else 'revoke_medical_term','medical_term',identifier)
             return output(get_term(c,identifier,user))
     @router.post('/{identifier}/review')
-    def review(identifier:int,body:ReviewIn,user=Depends(ctx.clinician)):return transition(identifier,body,user,'reviewed')
+    def review(identifier:int,body:ReviewIn,request: Request,user=Depends(ctx.clinician)):return transition(identifier,body,request,user,'reviewed')
     @router.post('/{identifier}/revoke')
-    def revoke(identifier:int,body:ReviewIn,user=Depends(ctx.clinician)):return transition(identifier,body,user,'revoked')
+    def revoke(identifier:int,body:ReviewIn,request: Request,user=Depends(ctx.clinician)):return transition(identifier,body,request,user,'revoked')
     app.include_router(router)

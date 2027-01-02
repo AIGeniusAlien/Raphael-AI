@@ -1593,8 +1593,9 @@ def install_knowledge(app, ctx):
             discovery_lock.release()
 
     @router.get("/sources")
-    def sources(user=Depends(ctx.clinician)):
-        with engine.begin() as c:
+    def sources(request: Request, user=Depends(ctx.clinician)):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
                                   " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
                                   "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
@@ -1647,11 +1648,8 @@ def install_knowledge(app, ctx):
 
     @router.post("/sources")
     def intake(body: SourceIn, request: Request, user=Depends(ctx.clinician)):
-        from dev_account import session_active
-        with engine.begin() as c:
-            c.exec_driver_sql("BEGIN IMMEDIATE")
-            if not session_active(c, request, user):
-                raise HTTPException(401, "Session revoked.")
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             return stage_source(c, body, request, user, include_body=True)
 
     async def read_packet(request: Request):
@@ -1810,8 +1808,9 @@ def install_knowledge(app, ctx):
                     "notice": "Recorded and current source status only; not a clinical or retrieval eligibility determination."}
 
     @router.get("/sources/{source_id}")
-    def source(source_id: int, user=Depends(ctx.clinician)):
-        with engine.begin() as c:
+    def source(source_id: int, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             result = _source_json(c, current)
@@ -1824,11 +1823,8 @@ def install_knowledge(app, ctx):
 
     @router.post("/sources/{source_id}/approve")
     def approve(source_id: int, request: Request, body: SourceReviewIn | None = None, user=Depends(ctx.clinician)):
-        from dev_account import session_active
-        with engine.begin() as c:
-            c.exec_driver_sql("BEGIN IMMEDIATE")
-            if not session_active(c, request, user):
-                raise HTTPException(401, "Session revoked.")
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             if current["status"] in {"revoked", "superseded"}:
@@ -1896,13 +1892,10 @@ def install_knowledge(app, ctx):
     @router.post("/sources/{source_id}/concerns/{observation_id}/reviews")
     def review_concern(source_id: int, observation_id: int, body: ConcernReviewIn,
                        request: Request, user=Depends(ctx.clinician)):
-        from dev_account import session_active
+        from dev_account import exact_session_transaction
         if body.confirm_review_without_clearance is not True:
             raise HTTPException(422, "Explicitly acknowledge that this review does not clear the hold.")
-        with engine.begin() as c:
-            c.exec_driver_sql("BEGIN IMMEDIATE")
-            if not session_active(c, request, user):
-                raise HTTPException(401, "Session revoked.")
+        with exact_session_transaction(engine, request, user) as c:
             source = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             concern = next((item for item in _pubmed_concerns(c, user["tenant"], source["url"])
@@ -1934,11 +1927,8 @@ def install_knowledge(app, ctx):
 
     @router.post("/sources/{source_id}/revoke")
     def revoke(source_id: int, request: Request, user=Depends(ctx.clinician)):
-        from dev_account import session_active
-        with engine.begin() as c:
-            c.exec_driver_sql("BEGIN IMMEDIATE")
-            if not session_active(c, request, user):
-                raise HTTPException(401, "Session revoked.")
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _withdraw_source(c, source_id)
             ctx.audit(c, user, "revoke_evidence_source", "evidence_source", source_id)
@@ -1952,8 +1942,9 @@ def install_knowledge(app, ctx):
                         "verification_notice": "Source revoked; stored provenance requires integrity review."}
 
     @router.get("/sources/{source_id}/observations")
-    def observations(source_id: int, user=Depends(ctx.clinician)):
-        with engine.begin() as c:
+    def observations(source_id: int, request: Request, user=Depends(ctx.clinician)):
+        from dev_account import exact_session_transaction
+        with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             rows = c.execute(text("SELECT o.*,u.username AS recorded_by_username FROM dev_evidence_observations o "
@@ -1974,19 +1965,17 @@ def install_knowledge(app, ctx):
                 except (ValueError, TypeError):
                     raise HTTPException(409, "Stored observation integrity check failed.") from None
                 items.append(item)
+            ctx.audit(c, user, "read_evidence_observations", "evidence_source", source_id)
             return {"source_id": source_id, "version_sha256": current["version_sha256"],
                     "count": count, "observations": items,
                     "notice": "Metadata observations only; no clinical currency or retraction finding."}
 
     @router.post("/sources/{source_id}/observations")
     def observe(source_id: int, body: ObservationIn, request: Request, user=Depends(ctx.clinician)):
-        from dev_account import session_active
+        from dev_account import exact_session_transaction
         if body.confirm_quarantine_if_changed is not True:
             raise HTTPException(422, "Explicitly confirm quarantine if metadata has changed.")
-        with engine.begin() as c:
-            c.exec_driver_sql("BEGIN IMMEDIATE")
-            if not session_active(c, request, user):
-                raise HTTPException(401, "Session revoked.")
+        with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             if current["version_sha256"] != body.version_sha256 or current["snapshot_json"] is None:

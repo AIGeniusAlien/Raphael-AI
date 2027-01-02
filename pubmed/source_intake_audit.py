@@ -1,0 +1,83 @@
+"""Exact local source-intake header lineage, not source or clinical certification."""
+import hashlib
+import json
+import re
+from datetime import datetime
+
+EVENT = "intake_evidence_source"
+LEGACY_RESOURCE = "evidence_source"
+PREFIX = "evidence_source_intake:v1:"
+PINNED = "exact_intake_audit_recorded"
+LEGACY = "legacy_intake_unpinned"
+INVALID = "integrity_review_required"
+MAX_HISTORY = 1000
+FIELDS = ("id", "tenant", "url", "version", "version_sha256", "content_sha256",
+          "snapshot_sha256", "created_by", "created_at")
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def digest_value(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def audit_resource(row):
+    """Pin the original identity, version, content, discovery and submitter.
+
+    Version/content hashes are independently reconstructed by excerpt checks
+    before approval/deduplication. This deliberately excludes mutable review
+    and monitoring fields. The same SQLite database stores this audit.
+    """
+    payload = {key: row[key] for key in FIELDS}
+    if (not all(positive(payload[key]) for key in ("id", "version", "created_by"))
+            or not all(isinstance(payload[key], str) and 0 < len(payload[key]) <= limit
+                       for key, limit in (("tenant", 200), ("url", 2048), ("created_at", 80)))
+            or not all(digest_value(payload[key]) for key in ("version_sha256", "content_sha256"))
+            or (payload["snapshot_sha256"] is not None and not digest_value(payload["snapshot_sha256"]))
+            or datetime.fromisoformat(payload["created_at"]).tzinfo is None):
+        raise ValueError("Invalid source intake header.")
+    raw = json.dumps({"schema": 1, **payload}, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return PREFIX + hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def reconcile(headers, anchors, *, limit=MAX_HISTORY):
+    """Return per-row state and tenant membership integrity, including orphans.
+
+    Legacy generic intake events attest membership only; no historical digest
+    is reconstructed or upgraded. A missing anchor is not a legacy review.
+    """
+    if len(headers) > limit or len(anchors) > limit:
+        raise ValueError("Source intake history exceeds bounded inventory.")
+    rows = {}
+    for header in headers:
+        identifier = header["id"]
+        if not positive(identifier) or identifier in rows:
+            raise ValueError("Invalid source intake membership.")
+        rows[identifier] = []
+    orphan = False
+    for anchor in anchors:
+        identifier = anchor["resource_id"]
+        if not positive(identifier) or identifier not in rows:
+            orphan = True
+        else:
+            rows[identifier].append(anchor)
+    states = {}
+    for header in headers:
+        identifier = header["id"]
+        matching = rows[identifier]
+        state = INVALID
+        try:
+            expected = audit_resource(header)
+            if (len(matching) == 1 and positive(matching[0]["actor_id"])
+                    and matching[0]["actor_id"] == header["created_by"]):
+                resource = matching[0]["resource_type"]
+                if resource == expected:
+                    state = PINNED
+                elif resource == LEGACY_RESOURCE:
+                    state = LEGACY
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            pass
+        states[identifier] = state
+    return states, not orphan and all(state != INVALID for state in states.values())

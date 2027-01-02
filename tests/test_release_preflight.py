@@ -14,14 +14,18 @@ OTHER_SHA = "b" * 40
 def fixtures():
     local = {
         "schema_version": 1, "status": "passed",
+        "source_identity": {boundary: {"commit": SHA, "clean": True}
+                            for boundary in ("start", "end")},
         "clinical_validation": False, "production_data_used": False,
-        "checks": [{"name": name, "status": "passed"} for name in REQUIRED_CHECKS]
+        "checks": [{"name": name, "status": "passed", "exit_code": 0, "timeout": False,
+                    "counts": {"tests": 1}} for name in REQUIRED_CHECKS]
         + [{"name": "ios-native", "status": "skipped"},
            {"name": "dependency-advisory-audit", "status": "skipped"}],
     }
     ci = {"source": "github_actions_api", "head_sha": SHA,
           "jobs": {name: "success" for name in (
               "regression", "ios-simulator", "dependency-audit", "engineering-watch")}}
+    ci["tested_shas"] = {name: SHA for name in ci["jobs"]}
     environment = {
         "RAPHAEL_DEV_PORTAL": "1",
         "RAPHAEL_DEV_SYNTHETIC_ONLY": "1",
@@ -53,6 +57,8 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
             (SHA, dict(ci, jobs=dict(ci["jobs"], regression="failure"))),
             (SHA, dict(ci, jobs={"regression": "success"})),
             ("bad", ci),
+            (SHA, dict(ci, tested_shas=None)),
+            (SHA, dict(ci, tested_shas=dict(ci["tested_shas"], regression=OTHER_SHA))),
         ]
         for tested_sha, evidence in invalid:
             with self.subTest(tested_sha=tested_sha, evidence=evidence):
@@ -60,11 +66,33 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
                                          environment=env, ci_evidence=evidence)
                 self.assertEqual(report["status"], "BLOCKED")
 
+    def test_report_itself_must_bind_to_clean_exact_source_at_both_boundaries(self):
+        local, ci, env = fixtures()
+        clean = {"commit": SHA, "clean": True}
+        cases = [None, {}, {"start": clean},
+                 {"start": clean, "end": {"commit": OTHER_SHA, "clean": True}},
+                 {"start": {"commit": OTHER_SHA, "clean": True}, "end": clean},
+                 {"start": {"commit": SHA, "clean": False}, "end": clean},
+                 {"start": clean, "end": {"commit": SHA, "clean": 1}},
+                 {"start": clean, "end": {"commit": None, "clean": False}}]
+        for identity in cases:
+            with self.subTest(identity=identity):
+                candidate = dict(local, source_identity=identity)
+                result = check_candidate(candidate, commit=SHA, verified_commit=SHA,
+                                         environment=env, ci_evidence=ci)
+                self.assertEqual(result["status"], "BLOCKED")
+                self.assertTrue(any(b.startswith("verification_source_")
+                                    for b in result["blockers"]))
+
     def test_missing_skipped_duplicate_or_failed_local_checks_are_blocked(self):
         local, ci, env = fixtures()
         cases = [
             None,
             dict(local, status="failed"),
+            dict(local, schema_version=True),
+            dict(local, checks=local["checks"] + [{"name":"extra", "status":"failed"}]),
+            dict(local, checks=[dict(item, exit_code=1, timeout=True) if item["name"]=="chromium" else item for item in local["checks"]]),
+            dict(local, checks=[dict(item, counts={"tests":14,"skipped":14}) if item["name"]=="chromium" else item for item in local["checks"]]),
             dict(local, clinical_validation=True),
             dict(local, production_data_used=True),
             dict(local, checks=local["checks"][:-3]),
@@ -81,6 +109,8 @@ class SyntheticPreviewPreflightTests(unittest.TestCase):
 
     def test_restricted_synthetic_environment_and_operator_pause_are_required(self):
         local, ci, env = fixtures()
+        self.assertEqual(check_candidate(local, commit=SHA, verified_commit=SHA,
+            environment=dict(env,RAPHAEL_RELEASE_PAUSE_FILE=""),ci_evidence=ci)["status"], "BLOCKED")
         for key in env:
             with self.subTest(key=key):
                 invalid = dict(env)

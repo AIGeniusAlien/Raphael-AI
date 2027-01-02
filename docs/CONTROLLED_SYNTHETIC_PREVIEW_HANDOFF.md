@@ -30,7 +30,15 @@ For the scripted demo, hosted configuration and smoke test commands, see
 3. Run source-level verification on an environment with Python dependencies,
    Node and Chromium installed:
    `python -m dev_verify --all --require-browser --output <reviewed-output-directory>`
-   Read its `results.json`. Do not count its skipped native/CI checks as passes.
+   Read its `results.json`. Both `source_identity.start` and `.end` must
+   contain the exact reviewed SHA and `clean: true`. Store results outside the
+   source tree (or the ignored `verification-results/` directory). Older reports
+   without source identity and reports from changed, dirty, or non-Git checkouts
+   cannot pass the preview gate; rerun from the clean exact checkout. These are
+   unsigned boundary observations, not continuous monitoring or attestation of
+   ignored files, environment dependencies or temporary/restored changes. Do not
+   relabel the CI merge commit as its PR head. Do not count skipped native/CI
+   checks as passes.
 4. Configure `RAPHAEL_DEV_PORTAL=1`,
    `RAPHAEL_DEV_SYNTHETIC_ONLY=1`,
    `RAPHAEL_RELEASE_SCOPE=consumer_candidate`,
@@ -51,13 +59,19 @@ For the scripted demo, hosted configuration and smoke test commands, see
        "ios-simulator": "success",
        "dependency-audit": "success",
        "engineering-watch": "success"
+     },
+     "tested_shas": {
+       "regression": "<actual-checkout-40-character-SHA>",
+       "ios-simulator": "<actual-checkout-40-character-SHA>",
+       "dependency-audit": "<actual-checkout-40-character-SHA>",
+       "engineering-watch": "<actual-checkout-40-character-SHA>"
      }
    }
    ```
 
    This is an **unsigned reviewer transcription**, not automatically trusted
    evidence. It can be falsified; independently consult the GitHub API/run logs
-   before accepting it. Do not create it with guessed statuses.
+   before accepting it. Each job must log its own checked-out SHA; all four must match the release SHA, not just the run label. Do not create it with guessed statuses.
 6. Run the fail-closed technical preflight. Replace angle-bracket placeholders
    with the verified paths/SHAs; **the source commit and verified commit must
    match exactly**:

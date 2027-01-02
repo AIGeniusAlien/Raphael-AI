@@ -1,3 +1,5 @@
+> 2027-01-01 paired explicit source withdrawal candidate (MK-012, KNOW-017/019/022/023): [separate terminal receipt and versioned audit pairing, pending withdrawal UI](JAN01_PAIRED_SOURCE_WITHDRAWAL_RECEIPTS.md). PR #49 exact regression passed 839 Python, 123 Node, 14 actual Chromium, seven mobile-source cases, audit/watch and unsigned iOS Release compile; simulator pending at recovery. Fresh exact CI required; no canonical state promotion.
+
 > 2027-01-01 referral and documentation candidate (JOURNEY-156/083, MASTER-004, CORE-004, COMPLETE-003): [integrated synthetic referral worklist and version-bound optional publication](JAN01_REFERRAL_DOCUMENTATION_RELEASE_CHECKPOINT.md), [machine-readable increment](JAN01_REFERRAL_DOCUMENTATION_TRACE.json). Fresh dependency-equipped full CI required; no canonical state promotion or clinical validation.
 
 # Founder-scope acceptance checkpoint — 2026-12-31

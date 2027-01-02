@@ -84,33 +84,73 @@ def reconcile(headers, anchors, *, limit=MAX_HISTORY):
 
 
 WITHDRAW_EVENT = "revoke_evidence_source"
-WITHDRAW_PREFIX = "evidence_source_withdrawal:v1:"
+WITHDRAW_PREFIX = "evidence_source_withdrawal:v1:"  # pre-receipt exact audit
+WITHDRAW_RECEIPT_PREFIX = "evidence_source_withdrawal:v2:"
+WITHDRAW_MEMBERSHIP_PREFIX = "evidence_withdrawal_membership:v2:"
 MAX_WITHDRAWALS = 4000
 
+# Independent local copy of the terminal marker, not an external signature.
+# No startup backfill: v1 and older generic events retain their actual basis.
+WITHDRAWAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS dev_evidence_withdrawal_receipts (
+ source_id INTEGER PRIMARY KEY,
+ tenant TEXT NOT NULL,
+ actor_id INTEGER NOT NULL,
+ resource_type TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dev_evidence_withdrawal_receipts_tenant
+ ON dev_evidence_withdrawal_receipts(tenant,source_id);
+"""
 
-def withdrawal_resource(header, actor_id):
+
+def withdrawal_resource(header, actor_id, *, paired=False):
     """Bind the explicit withdrawal to the exact original source header."""
     if not positive(actor_id):
         raise ValueError("Invalid withdrawal actor.")
-    raw = json.dumps({"schema": 1, "intake": audit_resource(header), "actor_id": actor_id},
+    raw = json.dumps({"schema": 2 if paired else 1, "intake": audit_resource(header), "actor_id": actor_id},
                      sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return WITHDRAW_PREFIX + hashlib.sha256(raw.encode("ascii")).hexdigest()
+    prefix = WITHDRAW_RECEIPT_PREFIX if paired else WITHDRAW_PREFIX
+    return prefix + hashlib.sha256(raw.encode("ascii")).hexdigest()
 
 
-def withdrawal_integrity(headers, events, *, limit=MAX_WITHDRAWALS):
-    """An explicitly withdrawn source cannot be made pending/approved again.
+def withdrawal_membership_resource(header, actor_id):
+    """Fail-safe terminal membership when the original header is damaged.
 
-    Legacy generic revocation events attest terminal membership only; older
-    repeated revocations are allowed. New exact events are single and bound to
-    header and actor. No event is manufactured for older automatic closures.
+    This does not attest the damaged excerpt, intake hash or review history.
     """
-    if len(events) > limit:
+    identifier, tenant = header["id"], header["tenant"]
+    if (not positive(identifier) or not positive(actor_id)
+            or not isinstance(tenant, str) or not 0 < len(tenant) <= 200):
+        raise ValueError("Invalid withdrawal membership.")
+    raw = json.dumps({"schema": 2, "source_id": identifier, "tenant": tenant, "actor_id": actor_id},
+                     sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return WITHDRAW_MEMBERSHIP_PREFIX + hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def withdrawal_integrity(headers, events, receipts=(), *, limit=MAX_WITHDRAWALS):
+    """Require paired v2 audit/receipt membership even for never-reviewed items.
+
+    Legacy generic and v1 records retain their original semantics, never
+    silently acquire a receipt. Each new receipt must have exactly one matching
+    v2 event and a terminal source. Either copy alone detects status rollback.
+    """
+    if len(events) > limit or len(receipts) > limit:
         raise ValueError("Source withdrawal history exceeds bounded inventory.")
     by_id = {row["id"]: row for row in headers}
     invalid = set()
     exact = set()
     legacy = set()
+    paired = set()
+    receipt_by_id = {}
     orphan = False
+    for receipt in receipts:
+        identifier = receipt["source_id"]
+        if not positive(identifier) or identifier not in by_id:
+            orphan = True
+        elif identifier in receipt_by_id:
+            invalid.add(identifier)
+        else:
+            receipt_by_id[identifier] = receipt
     for event in events:
         identifier = event["resource_id"]
         header = by_id.get(identifier)
@@ -118,19 +158,33 @@ def withdrawal_integrity(headers, events, *, limit=MAX_WITHDRAWALS):
             orphan = True
             continue
         try:
-            if header["status"] != "revoked" or not positive(event["actor_id"]):
+            actor = event["actor_id"]
+            if header["status"] != "revoked" or not positive(actor):
                 raise ValueError("Withdrawal no longer terminal.")
             resource = event["resource_type"]
             if resource == LEGACY_RESOURCE:
-                if identifier in exact:
+                if identifier in exact or identifier in receipt_by_id:
                     raise ValueError("Mixed exact and legacy withdrawal events.")
                 legacy.add(identifier)
-            elif resource == withdrawal_resource(header, event["actor_id"]):
-                if identifier in exact or identifier in legacy:
-                    raise ValueError("Duplicate or mixed exact withdrawal.")
-                exact.add(identifier)
+                continue
+            if not isinstance(resource, str) or identifier in exact or identifier in legacy:
+                raise ValueError("Duplicate or mixed exact withdrawal.")
+            receipt = receipt_by_id.get(identifier)
+            if resource.startswith(WITHDRAW_PREFIX):
+                if receipt is not None or resource != withdrawal_resource(header, actor):
+                    raise ValueError("Invalid or downgraded v1 withdrawal marker.")
             else:
-                raise ValueError("Invalid withdrawal marker.")
+                expected = (withdrawal_membership_resource(header, actor)
+                            if resource.startswith(WITHDRAW_MEMBERSHIP_PREFIX)
+                            else withdrawal_resource(header, actor, paired=True))
+                if (resource != expected or receipt is None
+                        or receipt["tenant"] != header["tenant"]
+                        or not positive(receipt["actor_id"]) or receipt["actor_id"] != actor
+                        or receipt["resource_type"] != expected):
+                    raise ValueError("Withdrawal receipt or event mismatch.")
+                paired.add(identifier)
+            exact.add(identifier)
         except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             invalid.add(identifier)
+    invalid.update(set(receipt_by_id) - paired)
     return invalid, orphan

@@ -127,6 +127,7 @@ def init_knowledge_schema(engine):
         c.exec_driver_sql("BEGIN IMMEDIATE")
         execute_sqlite_script(c, SCHEMA)
         execute_sqlite_script(c, review_receipts.SCHEMA)
+        execute_sqlite_script(c, source_intake_audit.WITHDRAWAL_SCHEMA)
         _init_quarantine_receipts(c)
         _init_monitor_receipts(c)
         from medical_terms import init_terms
@@ -477,8 +478,9 @@ def _source_intake_history(c, tenant):
         "LIMIT :limit"), params).mappings().all()
     try:
         states, consistent = source_intake_audit.reconcile(headers, anchors, limit=source_intake_audit.MAX_HISTORY)
-        invalid, orphan = source_intake_audit.withdrawal_integrity(headers, _withdrawal_events(c, tenant),
-                                                                  limit=source_intake_audit.MAX_WITHDRAWALS)
+        invalid, orphan = source_intake_audit.withdrawal_integrity(
+            headers, _withdrawal_events(c, tenant), _withdrawal_receipts(c, tenant),
+            limit=source_intake_audit.MAX_WITHDRAWALS)
         for identifier in invalid:
             states[identifier] = source_intake_audit.INVALID
         return states, consistent and not invalid and not orphan
@@ -501,16 +503,37 @@ def _withdrawal_events(c, tenant, source_id=None):
          "limit": source_intake_audit.MAX_WITHDRAWALS + 1}).mappings().all()
 
 
+def _withdrawal_receipts(c, tenant, source_id=None):
+    # A moved receipt must not disappear from the affected source's checks.
+    # At tenant scope include both stored receipt ownership and actual source
+    # ownership; direct checks use only the already-authorized source ID.
+    where = ("r.source_id=:i" if source_id is not None else
+             "r.source_id IN (SELECT source_id FROM dev_evidence_withdrawal_receipts WHERE tenant=:t "
+             "UNION SELECT id FROM dev_evidence_sources WHERE tenant=:t)")
+    return c.execute(text(
+        "SELECT r.source_id,r.actor_id,"
+        "CASE WHEN length(CAST(r.tenant AS BLOB))<=800 THEN r.tenant ELSE NULL END AS tenant,"
+        "CASE WHEN length(CAST(r.resource_type AS BLOB))<=100 THEN r.resource_type ELSE NULL END AS resource_type "
+        "FROM dev_evidence_withdrawal_receipts r "
+        "WHERE " + where + " LIMIT :limit"),
+        {"t": tenant, "i": source_id, "limit": source_intake_audit.MAX_WITHDRAWALS + 1}).mappings().all()
+
+
 def _record_explicit_withdrawal(c, current, user, ctx):
-    # A repeat never rewrites an existing event, even if it is damaged.
-    if _withdrawal_events(c, user["tenant"], current["id"]):
+    # A repeat never rewrites or reconstructs an existing event or receipt,
+    # even if either one is missing, moved or damaged.
+    if (_withdrawal_events(c, user["tenant"], current["id"])
+            or _withdrawal_receipts(c, user["tenant"], current["id"])):
         return
     try:
-        resource = source_intake_audit.withdrawal_resource(current, user["id"])
+        resource = source_intake_audit.withdrawal_resource(current, user["id"], paired=True)
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         # A corrupt header must never prevent a safety withdrawal. Preserve
-        # terminal membership without pretending to attest the broken bytes.
-        resource = source_intake_audit.LEGACY_RESOURCE
+        # paired terminal membership without attesting the broken bytes.
+        resource = source_intake_audit.withdrawal_membership_resource(current, user["id"])
+    c.execute(text("INSERT INTO dev_evidence_withdrawal_receipts(source_id,tenant,actor_id,resource_type) "
+                   "VALUES(:i,:t,:a,:r)"),
+              {"i": current["id"], "t": user["tenant"], "a": user["id"], "r": resource})
     ctx.audit(c, user, source_intake_audit.WITHDRAW_EVENT, resource, current["id"])
 
 
@@ -523,6 +546,7 @@ def _check_one_source_intake(c, source):
         _, consistent = source_intake_audit.reconcile([source], anchors)
         invalid, orphan = source_intake_audit.withdrawal_integrity(
             [source], _withdrawal_events(c, source["tenant"], source["id"]),
+            _withdrawal_receipts(c, source["tenant"], source["id"]),
             limit=source_intake_audit.MAX_WITHDRAWALS)
         consistent = consistent and not invalid and not orphan
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):

@@ -215,6 +215,34 @@ class TermsBrowserTests(unittest.TestCase):
                                 expect(page.locator('#coverage')).to_contain_text('1 approved chunks')
                                 expect(page.locator('#scope-topic')).to_have_value('gene_therapy')
                                 expect(page.locator('#scope-topic')).to_be_enabled()
+
+                                # Reject a healthy pending excerpt through the actual UI,
+                                # never by first granting retrieval eligibility.
+                                pending_id=results[1]['id']
+                                pending_row=page.locator('#sources article').filter(has_text='Synthetic packet browser 2')
+                                pending_row.get_by_role('button',name='Read excerpt and review').click()
+                                expect(page.locator('#source-detail')).to_contain_text('Synthetic packet browser 2')
+                                with page.expect_response(lambda r:r.url==base+f'/api/dev/knowledge/sources/{pending_id}/revoke' and r.request.method=='POST') as withdrawn:
+                                    page.get_by_role('button',name='Withdraw pending version',exact=True).click()
+                                self.assertEqual(withdrawn.value.status,200)
+                                expect(page.locator('#source-detail')).to_contain_text('revoked')
+                                with fixture_engine.begin() as c:
+                                    pin=c.execute(text("SELECT resource_type FROM dev_evidence_withdrawal_receipts WHERE source_id=:i"),{"i":pending_id}).scalar_one()
+                                    self.assertTrue(pin.startswith('evidence_source_withdrawal:v2:'))
+                                    c.execute(text("DELETE FROM dev_audit WHERE event='revoke_evidence_source' AND resource_id=:i"),{"i":pending_id})
+                                    c.execute(text("UPDATE dev_evidence_sources SET status='pending' WHERE id=:i"),{"i":pending_id})
+                                page.locator('#refresh').click()
+                                expect(page.locator('#coverage')).to_contain_text('no counts reported')
+                                pending_row.get_by_role('button',name='Read excerpt and review').click()
+                                expect(page.locator('#source-detail')).to_contain_text('Stored source intake or withdrawal audit requires integrity review')
+                                expect(page.get_by_role('button',name='Approve this version for local retrieval')).to_have_count(0)
+                                with page.expect_response(lambda r:r.url==base+f'/api/dev/knowledge/sources/{pending_id}/revoke' and r.request.method=='POST') as safe_withdrawal:
+                                    page.get_by_role('button',name='Withdraw pending version',exact=True).click()
+                                self.assertEqual(safe_withdrawal.value.status,200)
+                                expect(page.locator('#source-detail')).to_contain_text('revoked')
+                                with fixture_engine.connect() as c:
+                                    self.assertEqual(c.execute(text("SELECT resource_type FROM dev_evidence_withdrawal_receipts WHERE source_id=:i"),{"i":pending_id}).scalar_one(),pin)
+                                    self.assertEqual(c.execute(text("SELECT count(*) FROM dev_audit WHERE event='revoke_evidence_source' AND resource_id=:i"),{"i":pending_id}).scalar(),0)
                             finally:fixture_engine.dispose()
 
                             self.assertEqual(calls,[{'specialty':'gene_therapy','limit':10}])

@@ -19,7 +19,7 @@ from tests.test_intake_packet_api import manual
 ROOT = "/api/dev/knowledge"
 FUTURE = "9999-12-31T23:59:59+00:00"
 TABLES = ("dev_evidence_sources", "dev_evidence_discovery", "dev_evidence_chunks",
-          "dev_evidence_fts", "dev_evidence_review_receipts",
+          "dev_evidence_fts", "dev_evidence_review_receipts", "dev_evidence_withdrawal_receipts",
           "dev_evidence_observations", "dev_evidence_monitor_receipts",
           "dev_evidence_quarantine_receipts", "dev_evidence_concern_reviews",
           "dev_medical_terms", "dev_audit")

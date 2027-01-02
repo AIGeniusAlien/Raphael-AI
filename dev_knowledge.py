@@ -588,6 +588,7 @@ def _source_json(c, source, include_body=True):
         "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
     provenance = _provenance(source)
     result["authorization_class"] = _authorization_class(source)
+    result["review_scope"] = _review_scope(c, source, provenance)
     result["discovery_provenance"] = provenance
     result["metadata_monitor"] = _checked_monitor_state(c, source, provenance)
     if include_body:
@@ -603,6 +604,34 @@ def _authorization_class(source):
     registered = {"pubmed", "clinvar", "clinicaltrials"}
     return "authorized_registry_hostname" if str(source.get("source_type", "")).lower() in registered \
         else "manual_permission_attestation"
+
+def _review_scope(c, source, provenance):
+    """Report only current, receipt-bound review; not retrieval eligibility."""
+    content_status = source["status"]
+    if content_status == "approved":
+        receipt = _review_receipt_status(c, source)
+        content_status = receipt["status"]
+        if content_status == "exact_review_recorded":
+            if receipt.get("audit_status") != review_receipts.EXACT:
+                content_status = "explicit_review_required"
+            else:
+                try:
+                    _checked_chunks(source)
+                    content_status = "clinician_attested"
+                except HTTPException:
+                    content_status = "integrity_review_required"
+    if provenance is None:
+        provenance_status = ("not_recorded" if str(source.get("source_type", "")).lower()
+                             in {"pubmed", "clinvar", "clinicaltrials"}
+                             else "not_applicable_for_manual_excerpt")
+    else:
+        provenance_status = ("exact_discovery_snapshot_reviewed" if content_status == "clinician_attested"
+                             else content_status)
+    return {
+        "content": content_status,
+        "provenance": provenance_status,
+    }
+
 
 def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]

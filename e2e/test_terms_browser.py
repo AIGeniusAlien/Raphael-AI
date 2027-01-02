@@ -64,6 +64,23 @@ class TermsBrowserTests(unittest.TestCase):
                             page.locator('#term-source').select_option(str(source['id']));page.locator('#term-canonical').fill('violet calibrator');page.locator('#term-aliases').fill('violetwand');page.locator('#term-specialty').fill('Synthetic calibration');page.locator('#term-form button').click();expect(page.locator('#terms')).to_contain_text('pending');expect(page.locator('#term-coverage')).to_contain_text('No active')
                             page.locator('#query').fill('violetwand');page.locator('#search-form button').click();expect(page.locator('#results')).to_contain_text('No approved excerpt matched')
                             page.locator('#terms input[type=checkbox]').check();page.get_by_role('button',name='Review term mapping',exact=True).click();expect(page.locator('#terms')).to_contain_text('active for opt-in search');expect(page.locator('#term-coverage')).to_contain_text('1 active terms')
+                            expect(page.locator('#terms')).to_contain_text('Exact local review audit recorded')
+                            # In this isolated synthetic database only, simulate a legacy
+                            # deployment with the former unpinned audit shape.
+                            with engine.begin() as connection:
+                                changed=connection.execute(text("UPDATE dev_audit SET resource_type='medical_term' WHERE tenant='synthetic' AND event='review_medical_term'"))
+                                self.assertEqual(changed.rowcount,1)
+                            engine.dispose()
+                            page.reload()
+                            expect(page.locator('#terms')).to_contain_text('Legacy review lacks exact audit binding')
+                            expect(page.locator('#term-coverage')).to_contain_text('integrity review required')
+                            response=context.request.post('/api/dev/knowledge/search',data={'query':'violetwand','use_terms':True})
+                            self.assertEqual(response.status,409)
+                            page.locator('#terms input[type=checkbox]').check()
+                            page.get_by_role('button',name='Re-review legacy mapping',exact=True).click()
+                            expect(page.locator('#terms')).to_contain_text('Exact local review audit recorded')
+                            expect(page.locator('#term-coverage')).to_contain_text('1 active terms')
+                            page.locator('#query').fill('violetwand')
                             page.locator('#search-form button').click();expect(page.locator('#status')).to_contain_text('disabled');expect(page.locator('#results')).to_contain_text('No approved excerpt matched')
                             page.locator('#use-terms').check();page.locator('#search-form button').click();expect(page.locator('#status')).to_contain_text('expanded');expect(page.locator('#results')).to_contain_text('Synthetic terminology source')
                             page.get_by_role('button',name='Resolve stored citation and checksum').click();expect(page.locator('#citation')).to_contain_text('Violet calibrator')

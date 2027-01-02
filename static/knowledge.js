@@ -581,15 +581,19 @@
     const [data, counts] = await Promise.all([api('/knowledge/terms'), api('/knowledge/terms/coverage')]);
     if (generation !== expected) return;
     const integrityBlocked=data.integrity_status==='integrity_review_required'||counts.integrity_status==='integrity_review_required';
+    const historyBlocked=data.history_integrity_status && data.history_integrity_status!=='verified';
     const budgetBlocked=data.integrity_status==='coverage_budget_exceeded'||counts.integrity_status==='coverage_budget_exceeded';
     $('term-coverage').textContent = integrityBlocked ? 'Terminology integrity review required. Alias expansion and coverage are blocked; ordinary excerpt search remains available.' : budgetBlocked ? 'Terminology verification budget exceeded. Alias expansion and coverage are unavailable.' : counts.facets.length ? counts.facets.map(item => `${item.specialty}: ${item.active_terms} active terms, ${item.source_versions} source versions; clinical validation absent`).join('; ') : 'No active reviewed terminology coverage.';
     $('terms').replaceChildren();
     for (const term of data.terms) {
       const article = element('article'); article.dataset.termId = String(term.id);
+      const legacy=term.review_lineage_status==='legacy_unpinned';
       const corrupt=term.integrity_status==='integrity_review_required'||term.bound_source_review_required===true;
       article.appendChild(element('h3', term.canonical));
       if(corrupt)article.appendChild(element('p','Stored mapping or its bound source failed integrity checks. It cannot be reviewed or expanded; explicit withdrawal is available.'));
       else article.appendChild(element('p', `${term.aliases.join(', ')} → ${term.canonical} · ${term.specialty} · ${term.kind} · ${term.status} · ${term.active_for_search ? 'active for opt-in search' : 'inactive for search'}`));
+      if(legacy&&!corrupt)article.appendChild(element('p','Legacy review lacks exact audit binding. Re-read the mapping and current source, then explicitly review again before alias use.'));
+      else if(term.review_lineage_status==='exact_review_audit'&&!corrupt)article.appendChild(element('p','Exact local review audit recorded; not independent clinical validation.'));
       article.appendChild(element('p', `Source ${term.source_id}; version SHA-256 ${term.source_version_sha256}; mapping SHA-256 ${term.content_sha256}`, 'meta'));
       const source = element('button', 'Read bound source'); source.type = 'button';
       source.addEventListener('click', () => action(() => showSource(term.source_id))); if(!corrupt)article.appendChild(source);
@@ -598,8 +602,8 @@
         const check = element('input'); check.type = 'checkbox';
         label.append(check, document.createTextNode(corrupt?' I confirm withdrawal of this exact stored mapping; its historical payload is retained.':' I reviewed this exact mapping and bound source version. This is not independent clinical validation.'));
         article.appendChild(label);
-        for (const target of term.status === 'pending' && !corrupt ? ['review', 'revoke'] : ['revoke']) {
-          const button = element('button', target === 'review' ? 'Review term mapping' : 'Revoke term mapping'); button.type = 'button';
+        for (const target of (term.status === 'pending'||legacy) && !corrupt && !historyBlocked && !budgetBlocked ? ['review', 'revoke'] : ['revoke']) {
+          const button = element('button', target === 'review' ? (legacy ? 'Re-review legacy mapping' : 'Review term mapping') : 'Revoke term mapping'); button.type = 'button';
           button.addEventListener('click', () => action(async () => {
             if (!check.checked) throw new Error('Read the bound source and attest review of this exact mapping first.');
             button.disabled = true;

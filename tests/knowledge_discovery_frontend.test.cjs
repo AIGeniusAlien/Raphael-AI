@@ -899,10 +899,14 @@ test('individual source intake diagnostics distinguish pinned, legacy and damage
     const detail=c.elements.get('source-detail');
     assert.ok(texts(detail).some(t=>t.includes(notice)));
     assert.equal(Boolean(descendant(detail,el=>el.textContent==='Approve this version for local retrieval')),!blocked);
-    if(blocked){
-      descendant(detail,el=>el.textContent==='Withdraw pending version').listeners.click();await turn();
-      assert.equal(revoked,true);
-    }
+    // Reviewers may reject an ordinary pending source without approving it
+    // first; both healthy and damaged pending versions have the safety action.
+    const withdraw=descendant(detail,el=>el.textContent==='Withdraw pending version');
+    assert.ok(withdraw);
+    withdraw.listeners.click();await turn();
+    assert.equal(revoked,true);
+    assert.equal(c.calls.filter(call=>call.path.endsWith('/approve')).length,0);
+    assert.equal(Boolean(descendant(detail,el=>el.textContent==='Approve this version for local retrieval')),false);
   }
 });
 

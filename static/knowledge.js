@@ -378,7 +378,7 @@
       }));
       holder.appendChild(approve);
     }
-    if (source.status === 'approved' || (intakeBlocked && source.status === 'pending')) {
+    if (source.status === 'approved' || source.status === 'pending') {
       const revoke = element('button', source.status==='pending'?'Withdraw pending version':'Revoke this version from retrieval'); revoke.type = 'button';
       revoke.addEventListener('click', () => action(async () => {
         if (sourceGeneration !== expected || generation !== session) return;

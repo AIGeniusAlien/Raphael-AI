@@ -150,6 +150,7 @@ class TermsBrowserTests(unittest.TestCase):
                             self.assertEqual(len(context.request.get('/api/dev/knowledge/sources').json()),3)
                             page.locator('#packet-results button').first.click()
                             expect(page.locator('#source-detail')).to_contain_text('Synthetic packet browser 1')
+                            expect(page.locator('#source-detail')).to_contain_text('Exact local source intake audit recorded')
                             page.locator('#source-detail input[type=checkbox]').check()
                             with page.expect_response(lambda r:r.url==base+'/api/dev/knowledge/sources/'+str(results[0]['id'])+'/approve' and r.request.method=='POST') as pending_approval:
                                 page.get_by_role('button',name='Approve this version for local retrieval').click()

@@ -292,6 +292,13 @@
     holder.appendChild(element('p', `Version SHA-256: ${source.version_sha256}`, 'meta'));
     holder.appendChild(element('p', `Permission declaration: ${source.license_declaration}`));
     holder.appendChild(element('p', source.verification_notice, 'warning'));
+    const intakeBlocked=source.intake_audit_status==='integrity_review_required'||source.intake_history_status==='integrity_review_required';
+    if(intakeBlocked)
+      holder.appendChild(element('p','Stored source intake audit requires integrity review. Approval is blocked; withdrawal remains available.','warning'));
+    else if(source.intake_audit_status==='exact_intake_audit_recorded')
+      holder.appendChild(element('p','Exact local source intake audit recorded; supplied excerpt not independently verified.','meta'));
+    else if(source.intake_audit_status==='legacy_intake_unpinned')
+      holder.appendChild(element('p','Legacy intake lacks exact original audit binding. Explicit version and permission review is required for pending approval.','warning'));
     if(source.review_receipt?.status==='exact_review_recorded')
       holder.appendChild(element('p','Exact local review receipt SHA-256: '+source.review_receipt.approval_sha256,'meta'));
     else if(source.review_receipt?.status==='explicit_review_required')
@@ -345,7 +352,7 @@
     }
     holder.appendChild(element('pre', source.content));
     if (source.status === 'revoked' || source.status === 'superseded') return;
-    if (!source.safety_hold?.hold_active && !requirement?.approval_blocked && !trialRequirement?.approval_blocked && source.review_receipt?.status!=='integrity_review_required') {
+    if (!intakeBlocked && !source.safety_hold?.hold_active && !requirement?.approval_blocked && !trialRequirement?.approval_blocked && source.review_receipt?.status!=='integrity_review_required') {
       const label = element('label', undefined, 'checkbox');
       const checked = document.createElement('input'); checked.type = 'checkbox';
       label.appendChild(checked);
@@ -366,8 +373,8 @@
       }));
       holder.appendChild(approve);
     }
-    if (source.status === 'approved') {
-      const revoke = element('button', 'Revoke this version from retrieval'); revoke.type = 'button';
+    if (source.status === 'approved' || (intakeBlocked && source.status === 'pending')) {
+      const revoke = element('button', source.status==='pending'?'Withdraw pending version':'Revoke this version from retrieval'); revoke.type = 'button';
       revoke.addEventListener('click', () => action(async () => {
         if (sourceGeneration !== expected || generation !== session) return;
         await api(`/knowledge/sources/${id}/revoke`, {});

@@ -878,3 +878,30 @@ test('packet history distinguishes legacy unpinned intake and rejects changed au
   assert.equal(c.elements.get('packet-history-detail').children.length,0);
   assert.match(c.elements.get('status').textContent,/mismatched/);
 });
+
+test('individual source intake diagnostics distinguish pinned, legacy and damaged histories',async()=>{
+  for(const [audit,history,notice,blocked] of [
+    ['exact_intake_audit_recorded','consistent','Exact local source intake audit recorded',false],
+    ['legacy_intake_unpinned','consistent','Legacy intake lacks exact original audit binding',false],
+    ['integrity_review_required','integrity_review_required','Stored source intake audit requires integrity review',true],
+    ['exact_intake_audit_recorded','integrity_review_required','Stored source intake audit requires integrity review',true],
+  ]){
+    const source={...concernSource,id:62,status:'pending',discovery_provenance:null,safety_hold:null,
+      intake_audit_status:audit,intake_history_status:history};
+    let revoked=false;
+    const c=controller(false,(path,options)=>{
+      if(path.endsWith('/revoke')){revoked=true;return {status:200,data:{...source,status:'revoked'}};}
+      assert.equal(path,'/api/dev/knowledge/sources/62');
+      return {status:200,data:revoked?{...source,status:'revoked'}:source};
+    },[source]);
+    await turn();
+    c.elements.get('sources').children[0].children.find(el=>el.tag==='button').listeners.click();await turn();
+    const detail=c.elements.get('source-detail');
+    assert.ok(texts(detail).some(t=>t.includes(notice)));
+    assert.equal(Boolean(descendant(detail,el=>el.textContent==='Approve this version for local retrieval')),!blocked);
+    if(blocked){
+      descendant(detail,el=>el.textContent==='Withdraw pending version').listeners.click();await turn();
+      assert.equal(revoked,true);
+    }
+  }
+});

@@ -69,6 +69,7 @@ class IntakePacketAPITests(unittest.TestCase):
         for record,item,(provider,topic) in zip(result["results"],items,(("pubmed","genomic_medicine"),("clinvar","hbb"),("clinicaltrials","gene_therapy"))):
             self.assertTrue(record["discovery_linked"]);self.assertNotIn(item["discovery_receipt"],r.text)
             source=self.client.get(ROOT+"/sources/"+str(record["id"])).json()
+            self.assertEqual(source["intake_audit_status"],"exact_intake_audit_recorded")
             self.assertEqual(source["discovery_provenance"]["provider"],provider)
             self.assertEqual(source["discovery_provenance"]["topic"],topic)
             path=ROOT+"/sources/"+str(record["id"])+"/approve"

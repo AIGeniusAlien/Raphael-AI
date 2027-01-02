@@ -36,7 +36,7 @@ from pubmed.monitoring import compare_observation, monitor_summary, validated_me
 from pubmed.trial_quarantine import confirmed_trial_change, trial_replacement_matches
 from pubmed.topic_scope import (require_scope, snapshot_scope, inventory_template, empty_counts,
                                 MAX_LINKED_VERSIONS, SQL_SCOPE_FILTER)
-from pubmed import review_receipts, quarantine_receipts, monitor_receipts
+from pubmed import review_receipts, quarantine_receipts, monitor_receipts, source_intake_audit
 from pubmed.concern_review import (
     DISPOSITIONS, MAX_REVIEWS_PER_CONCERN, exact_review_binding, independent_account, positive_quarantine,
 )
@@ -116,6 +116,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS dev_evidence_fts USING fts5(
 );
 CREATE INDEX IF NOT EXISTS dev_evidence_sources_tenant ON dev_evidence_sources(tenant,status);
 CREATE INDEX IF NOT EXISTS dev_evidence_chunks_source ON dev_evidence_chunks(source_id);
+CREATE INDEX IF NOT EXISTS dev_source_intake_audit ON dev_audit(tenant,event,resource_id)
+ WHERE event='intake_evidence_source';
 """
 
 
@@ -452,6 +454,56 @@ def _init_monitor_receipts(c):
                     _insert_monitor_receipt(c,value,"legacy_audit_reconciled")
         except (ValueError,TypeError,KeyError,RecursionError,OverflowError):
             continue
+
+
+SOURCE_INTAKE_ERROR = "Stored source intake audit integrity requires review; no intake or approval changes committed."
+
+
+def _source_intake_history(c, tenant):
+    # Only the bounded immutable headers and original audit events, not
+    # excerpt/snapshot bodies or later review/monitoring metadata.
+    params = {"t": tenant, "limit": source_intake_audit.MAX_HISTORY + 1, "event": source_intake_audit.EVENT}
+    headers = c.execute(text("SELECT s.id,s.tenant,s.version,s.created_by,"
+        "CASE WHEN length(CAST(s.url AS BLOB))<=8192 THEN s.url ELSE NULL END AS url,"
+        "CASE WHEN length(CAST(s.created_at AS BLOB))<=80 THEN s.created_at ELSE NULL END AS created_at,"
+        "CASE WHEN length(CAST(s.version_sha256 AS BLOB))=64 THEN s.version_sha256 ELSE NULL END AS version_sha256,"
+        "CASE WHEN length(CAST(s.content_sha256 AS BLOB))=64 THEN s.content_sha256 ELSE NULL END AS content_sha256,"
+        "CASE WHEN d.source_id IS NULL THEN NULL WHEN length(CAST(d.snapshot_sha256 AS BLOB))=64 "
+        "THEN d.snapshot_sha256 ELSE '' END AS snapshot_sha256 "
+        "FROM dev_evidence_sources s LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id "
+        "WHERE s.tenant=:t LIMIT :limit"), params).mappings().all()
+    anchors = c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=100 "
+        "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit WHERE tenant=:t AND event=:event "
+        "LIMIT :limit"), params).mappings().all()
+    try:
+        return source_intake_audit.reconcile(headers, anchors, limit=source_intake_audit.MAX_HISTORY)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        raise HTTPException(409, SOURCE_INTAKE_ERROR) from None
+
+
+def _checked_source_intake_history(c, tenant):
+    states, consistent = _source_intake_history(c, tenant)
+    if not consistent:
+        raise HTTPException(409, SOURCE_INTAKE_ERROR)
+    return states
+
+
+def _check_one_source_intake(c, source):
+    anchors = c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=100 "
+        "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit WHERE tenant=:t AND event=:event "
+        "AND resource_id=:i LIMIT 2"), {"t": source["tenant"], "event": source_intake_audit.EVENT,
+                                      "i": source["id"]}).mappings().all()
+    try:
+        _, consistent = source_intake_audit.reconcile([source], anchors)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        consistent = False
+    if not consistent:
+        raise HTTPException(409, SOURCE_INTAKE_ERROR)
+
+
+def _intake_status(result, states, consistent):
+    return {**result, "intake_audit_status": states.get(result["id"], source_intake_audit.INVALID),
+            "intake_history_status": "consistent" if consistent else source_intake_audit.INVALID}
 
 
 def _source_json(c, source, include_body=True):
@@ -853,6 +905,7 @@ def _record_quarantine_receipt(c, tenant, source_id):
 
 def _check_approved_lineage(c, tenant, source, snapshot):
     """A stored approved flag alone is not evidence eligibility."""
+    _check_one_source_intake(c, source)
     _check_review_receipt(c, source)
     try:
         if (source["tenant"] != tenant or source["status"] != "approved"
@@ -914,6 +967,7 @@ def discovery_inventory(c, tenant):
     clinical competence, clinical currency, source truth or permission verification.
     """
     _inventory_budget(c, tenant)
+    _checked_source_intake_history(c, tenant)
     _check_review_membership(c, tenant)
     providers = inventory_template()
     index = {(provider["id"], topic["id"]): topic
@@ -1596,15 +1650,16 @@ def install_knowledge(app, ctx):
     def sources(request: Request, user=Depends(ctx.clinician)):
         from dev_account import exact_session_transaction
         with exact_session_transaction(engine, request, user) as c:
+            states, consistent = _source_intake_history(c, user["tenant"])
             rows = c.execute(text("SELECT s.*,u.username AS reviewed_by_username,d.snapshot_json,d.snapshot_sha256" + _OBSERVATION_COLUMNS +
                                   " FROM dev_evidence_sources s LEFT JOIN dev_users u ON u.id=s.reviewed_by "
                                   "LEFT JOIN dev_evidence_discovery d ON d.source_id=s.id" + _OBSERVATION_JOIN +
                                   " WHERE s.tenant=:t ORDER BY s.id DESC"),
                              {"t": user["tenant"]}).mappings().all()
             ctx.audit(c, user, "list_evidence_sources", "evidence_source")
-            return [_source_json(c, dict(row), include_body=False) for row in rows]
+            return [_intake_status(_source_json(c, dict(row), include_body=False), states, consistent) for row in rows]
 
-    def stage_source(c, body, request, user, *, include_body):
+    def stage_source(c, body, request, user, *, include_body, intake_membership):
         """Existing immutable version contract, shared by single and packet intake."""
         values = body.model_dump(mode="json", exclude={"discovery_receipt"})
         digest = hashlib.sha256(body.content.encode()).hexdigest()
@@ -1624,7 +1679,9 @@ def install_knowledge(app, ctx):
             _check_all_chunks(c, current)
             result = _source_json(c, current, include_body=include_body)
             result["deduplicated"] = True
-            return result
+            return _intake_status(result, intake_membership, True)
+        if len(intake_membership) >= source_intake_audit.MAX_HISTORY:
+            raise HTTPException(409, "Local source intake history limit reached.")
         version = c.execute(text("SELECT COALESCE(MAX(version),0)+1 FROM dev_evidence_sources WHERE tenant=:t AND url=:u"),
                             {"t": user["tenant"], "u": body.url}).scalar()
         row = c.execute(text("INSERT INTO dev_evidence_sources(tenant,url,version,title,body,content_sha256,version_sha256,"
@@ -1641,16 +1698,19 @@ def install_knowledge(app, ctx):
             chunk_id = excerpt_chunk_id(user["tenant"], body.url, version_hash, ordinal, chunk)
             c.execute(text("INSERT INTO dev_evidence_chunks(chunk_id,source_id,ordinal,body) VALUES (:id,:s,:o,:b)"),
                       {"id": chunk_id, "s": source_id, "o": ordinal, "b": chunk})
-        ctx.audit(c, user, "intake_evidence_source", "evidence_source", source_id)
-        result = _source_json(c, _source(c, source_id, user["tenant"]), include_body=include_body)
+        current = _source(c, source_id, user["tenant"])
+        ctx.audit(c, user, source_intake_audit.EVENT, source_intake_audit.audit_resource(current), source_id)
+        intake_membership[source_id] = source_intake_audit.PINNED
+        result = _source_json(c, current, include_body=include_body)
         result["deduplicated"] = False
-        return result
+        return _intake_status(result, intake_membership, True)
 
     @router.post("/sources")
     def intake(body: SourceIn, request: Request, user=Depends(ctx.clinician)):
         from dev_account import exact_session_transaction
         with exact_session_transaction(engine, request, user) as c:
-            return stage_source(c, body, request, user, include_body=True)
+            membership = _checked_source_intake_history(c, user["tenant"])
+            return stage_source(c, body, request, user, include_body=True, intake_membership=membership)
 
     async def read_packet(request: Request):
         # Bound the wire payload before parsing, including chunked requests.
@@ -1705,13 +1765,14 @@ def install_knowledge(app, ctx):
             if not session_active(c, request, user):
                 raise HTTPException(401, "Session revoked.")
             membership = checked_packet_history(c, user["tenant"])
+            source_membership = _checked_source_intake_history(c, user["tenant"])
             if len(membership) >= MAX_PACKET_HISTORY:
                 raise HTTPException(409, "Local packet history limit reached; no packet changes committed.")
             results = []
             manifest_items = []
             for index, item in enumerate(body.sources):
                 try:
-                    staged = stage_source(c, item, request, user, include_body=False)
+                    staged = stage_source(c, item, request, user, include_body=False, intake_membership=source_membership)
                 except HTTPException as exc:
                     if exc.status_code == 409:
                         # No earlier staged item or audit survives a later failure.
@@ -1814,6 +1875,8 @@ def install_knowledge(app, ctx):
             current = _source(c, source_id, user["tenant"])
             _check_quarantine_receipts(c, user["tenant"])
             result = _source_json(c, current)
+            states, consistent = _source_intake_history(c, user["tenant"])
+            result = _intake_status(result, states, consistent)
             result["review_receipt"] = _review_receipt_status(c, current)
             result["safety_hold"] = _safety_hold(c, current, user)
             result["clinvar_version_requirement"] = _clinvar_version_requirement(c, current, _provenance(current))
@@ -1829,6 +1892,11 @@ def install_knowledge(app, ctx):
             _check_quarantine_receipts(c, user["tenant"])
             if current["status"] in {"revoked", "superseded"}:
                 raise HTTPException(409, "Revoked or superseded versions cannot be reapproved; submit a new version.")
+            membership = _checked_source_intake_history(c, user["tenant"])
+            if (current["status"] == "pending" and membership[source_id] == source_intake_audit.LEGACY
+                    and (body is None or body.version_sha256 != current["version_sha256"]
+                         or body.provenance_reviewed is not True)):
+                raise HTTPException(409, "Legacy intake needs explicit exact-version and permission review.")
             provenance = _provenance(current)
             if body is not None and body.version_sha256 is not None and body.version_sha256 != current["version_sha256"]:
                 raise HTTPException(409, "Review the exact source version first.")
@@ -1884,7 +1952,7 @@ def install_knowledge(app, ctx):
             if provenance and provenance["provider"] == "clinvar" and provenance["record"].get("vcv_accession_version_reported"):
                 alias_withdrawals = _withdraw_clinvar_aliases(c, user["tenant"], current["url"], actor_id=user["id"])
             approved = _source(c, source_id, user["tenant"])
-            result = _source_json(c, approved)
+            result = _intake_status(_source_json(c, approved), membership, True)
             result["review_receipt"] = _review_receipt_status(c, approved)
             result["identity_alias_withdrawals"] = alias_withdrawals
             return result

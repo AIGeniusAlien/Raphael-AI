@@ -74,7 +74,7 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(results[0]["retrieval_method"], "sqlite_fts5_lexical")
         self.assertIn("not_independently_verified", results[0]["review_status"])
 
-    def test_citation_resolves_exact_stored_excerpt_url_hash_and_reviewer(self):
+    def test_registered_source_types_cannot_claim_an_unrelated_host(self):\n        for source_type, url in (\n            ("pubmed", "https://example.org/article"),\n            ("clinvar", "https://clinicaltrials.gov/study/NCT00000001"),\n            ("clinicaltrials", "https://example.org/trial"),\n        ):\n            response = self.client.post("/api/dev/knowledge/sources", json={\n                "title": "Synthetic registry fixture", "url": url,\n                "content": "Synthetic registry content for validation only.",\n                "license_declaration": "Test-owned synthetic text; permission granted.",\n                "permission_attested": True, "org": "Synthetic test", "tier": "D",\n                "source_type": source_type,\n            })\n            self.assertEqual(response.status_code, 422, response.text)\n\n    def test_registered_source_type_accepts_its_authorized_host_and_remains_pending(self):\n        source = self.source(source_type="pubmed", url="https://pubmed.ncbi.nlm.nih.gov/123/")\n        self.assertEqual(source["status"], "pending")\n        self.assertEqual(source["source_type"], "pubmed")\n\n    def test_citation_resolves_exact_stored_excerpt_url_hash_and_reviewer(self):
         source = self.source()
         self.approve(source["id"])
         hit = self.search()[0]

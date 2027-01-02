@@ -306,6 +306,7 @@ def install_dev_portal(app, engine, assessment_generator=None):
     from conversation_attachments import AttachmentLimit
     if not any(item.cls is AttachmentLimit for item in app.user_middleware):app.add_middleware(AttachmentLimit)
     router = APIRouter(prefix="/api/dev", tags=["synthetic development portal"])
+    from auth.role_capabilities import capabilities_for, has_capability
 
     from dev_security import RequestBudget
     request_budget=RequestBudget()

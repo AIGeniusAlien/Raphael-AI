@@ -14,6 +14,7 @@ from sqlalchemy import create_engine, text, event
 
 from dev_portal import (COOKIE_NAME, LOGIN_MAX_FAILURES, create_dev_user,
                         init_portal_schema, install_dev_portal)
+from auth.role_capabilities import capabilities_for, has_capability
 
 
 class DevAdministrationTests(unittest.TestCase):
@@ -60,6 +61,23 @@ class DevAdministrationTests(unittest.TestCase):
             "username": "new-patient", "role": "patient", "password": self.password}).status_code, 409)
         self.assertEqual(self.client.post("/api/dev/admin/users", json={
             "username": "wrong", "role": "platform_admin", "password": self.password}).status_code, 422)
+
+    def test_session_exposes_centralized_least_privilege_capabilities(self):
+        expected = {
+            "admin": "admin.manage_synthetic_accounts",
+            "clinician": "clinician.review_evidence",
+            "patient": "patient.self_ai",
+        }
+        for username, capability in expected.items():
+            self.login(username)
+            session = self.client.get("/api/dev/session").json()
+            self.assertEqual(session["capability_policy"], "synthetic_development_v1")
+            self.assertEqual(session["capabilities"], list(capabilities_for(session["role"])))
+            self.assertIn(capability, session["capabilities"])
+            self.assertTrue(has_capability(session["role"], capability))
+        with self.assertRaises(ValueError):
+            capabilities_for("unknown")
+        self.assertFalse(has_capability("unknown", "admin.manage_synthetic_accounts"))
 
     def test_nonadmins_and_cross_tenant_mutations_are_denied(self):
         self.assertEqual(self.client.get("/api/dev/admin/users").status_code, 401)

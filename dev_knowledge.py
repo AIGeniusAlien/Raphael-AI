@@ -2284,4 +2284,4 @@ def install_knowledge(app, ctx):
 
     app.include_router(router)
     from medical_terms import install_terms
-    install_terms(app,ctx)\n    @model_validator(mode="after")\n    def registered_source_identity(self):\n        """Bind registered evidence families to official registry hosts."""\n        registered_hosts = {\n            "pubmed": {"pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov"},\n            "clinvar": {"www.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov"},\n            "clinicaltrials": {"clinicaltrials.gov", "www.clinicaltrials.gov"},\n        }\n        hosts = registered_hosts.get(self.source_type.lower())\n        if hosts is None:\n            return self\n        host = (urlsplit(self.url).hostname or "").lower().rstrip(".")\n        if host not in hosts and not any(host.endswith("." + allowed) for allowed in hosts):\n            raise ValueError(f"{self.source_type} source must use its authorized registry hostname.")\n        return self\n
+    install_terms(app,ctx)

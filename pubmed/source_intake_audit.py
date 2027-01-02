@@ -81,3 +81,56 @@ def reconcile(headers, anchors, *, limit=MAX_HISTORY):
             pass
         states[identifier] = state
     return states, not orphan and all(state != INVALID for state in states.values())
+
+
+WITHDRAW_EVENT = "revoke_evidence_source"
+WITHDRAW_PREFIX = "evidence_source_withdrawal:v1:"
+MAX_WITHDRAWALS = 4000
+
+
+def withdrawal_resource(header, actor_id):
+    """Bind the explicit withdrawal to the exact original source header."""
+    if not positive(actor_id):
+        raise ValueError("Invalid withdrawal actor.")
+    raw = json.dumps({"schema": 1, "intake": audit_resource(header), "actor_id": actor_id},
+                     sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return WITHDRAW_PREFIX + hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+
+def withdrawal_integrity(headers, events, *, limit=MAX_WITHDRAWALS):
+    """An explicitly withdrawn source cannot be made pending/approved again.
+
+    Legacy generic revocation events attest terminal membership only; older
+    repeated revocations are allowed. New exact events are single and bound to
+    header and actor. No event is manufactured for older automatic closures.
+    """
+    if len(events) > limit:
+        raise ValueError("Source withdrawal history exceeds bounded inventory.")
+    by_id = {row["id"]: row for row in headers}
+    invalid = set()
+    exact = set()
+    legacy = set()
+    orphan = False
+    for event in events:
+        identifier = event["resource_id"]
+        header = by_id.get(identifier)
+        if header is None:
+            orphan = True
+            continue
+        try:
+            if header["status"] != "revoked" or not positive(event["actor_id"]):
+                raise ValueError("Withdrawal no longer terminal.")
+            resource = event["resource_type"]
+            if resource == LEGACY_RESOURCE:
+                if identifier in exact:
+                    raise ValueError("Mixed exact and legacy withdrawal events.")
+                legacy.add(identifier)
+            elif resource == withdrawal_resource(header, event["actor_id"]):
+                if identifier in exact or identifier in legacy:
+                    raise ValueError("Duplicate or mixed exact withdrawal.")
+                exact.add(identifier)
+            else:
+                raise ValueError("Invalid withdrawal marker.")
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            invalid.add(identifier)
+    return invalid, orphan

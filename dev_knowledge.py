@@ -456,14 +456,14 @@ def _init_monitor_receipts(c):
             continue
 
 
-SOURCE_INTAKE_ERROR = "Stored source intake audit integrity requires review; no intake or approval changes committed."
+SOURCE_INTAKE_ERROR = "Stored source intake or explicit withdrawal audit integrity requires review; no intake or approval changes committed."
 
 
 def _source_intake_history(c, tenant):
     # Only the bounded immutable headers and original audit events, not
     # excerpt/snapshot bodies or later review/monitoring metadata.
     params = {"t": tenant, "limit": source_intake_audit.MAX_HISTORY + 1, "event": source_intake_audit.EVENT}
-    headers = c.execute(text("SELECT s.id,s.tenant,s.version,s.created_by,"
+    headers = c.execute(text("SELECT s.id,s.tenant,s.version,s.created_by,s.status,"
         "CASE WHEN length(CAST(s.url AS BLOB))<=8192 THEN s.url ELSE NULL END AS url,"
         "CASE WHEN length(CAST(s.created_at AS BLOB))<=80 THEN s.created_at ELSE NULL END AS created_at,"
         "CASE WHEN length(CAST(s.version_sha256 AS BLOB))=64 THEN s.version_sha256 ELSE NULL END AS version_sha256,"
@@ -476,7 +476,12 @@ def _source_intake_history(c, tenant):
         "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit WHERE tenant=:t AND event=:event "
         "LIMIT :limit"), params).mappings().all()
     try:
-        return source_intake_audit.reconcile(headers, anchors, limit=source_intake_audit.MAX_HISTORY)
+        states, consistent = source_intake_audit.reconcile(headers, anchors, limit=source_intake_audit.MAX_HISTORY)
+        invalid, orphan = source_intake_audit.withdrawal_integrity(headers, _withdrawal_events(c, tenant),
+                                                                  limit=source_intake_audit.MAX_WITHDRAWALS)
+        for identifier in invalid:
+            states[identifier] = source_intake_audit.INVALID
+        return states, consistent and not invalid and not orphan
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         raise HTTPException(409, SOURCE_INTAKE_ERROR) from None
 
@@ -488,6 +493,27 @@ def _checked_source_intake_history(c, tenant):
     return states
 
 
+def _withdrawal_events(c, tenant, source_id=None):
+    return c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=100 "
+        "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit WHERE tenant=:t AND event=:e"
+        + (" AND resource_id=:i" if source_id is not None else "") + " LIMIT :limit"),
+        {"t": tenant, "e": source_intake_audit.WITHDRAW_EVENT, "i": source_id,
+         "limit": source_intake_audit.MAX_WITHDRAWALS + 1}).mappings().all()
+
+
+def _record_explicit_withdrawal(c, current, user, ctx):
+    # A repeat never rewrites an existing event, even if it is damaged.
+    if _withdrawal_events(c, user["tenant"], current["id"]):
+        return
+    try:
+        resource = source_intake_audit.withdrawal_resource(current, user["id"])
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        # A corrupt header must never prevent a safety withdrawal. Preserve
+        # terminal membership without pretending to attest the broken bytes.
+        resource = source_intake_audit.LEGACY_RESOURCE
+    ctx.audit(c, user, source_intake_audit.WITHDRAW_EVENT, resource, current["id"])
+
+
 def _check_one_source_intake(c, source):
     anchors = c.execute(text("SELECT resource_id,actor_id,CASE WHEN length(CAST(resource_type AS BLOB))<=100 "
         "THEN resource_type ELSE NULL END AS resource_type FROM dev_audit WHERE tenant=:t AND event=:event "
@@ -495,6 +521,10 @@ def _check_one_source_intake(c, source):
                                       "i": source["id"]}).mappings().all()
     try:
         _, consistent = source_intake_audit.reconcile([source], anchors)
+        invalid, orphan = source_intake_audit.withdrawal_integrity(
+            [source], _withdrawal_events(c, source["tenant"], source["id"]),
+            limit=source_intake_audit.MAX_WITHDRAWALS)
+        consistent = consistent and not invalid and not orphan
     except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
         consistent = False
     if not consistent:
@@ -2026,7 +2056,7 @@ def install_knowledge(app, ctx):
         with exact_session_transaction(engine, request, user) as c:
             current = _source(c, source_id, user["tenant"])
             _withdraw_source(c, source_id, actor_id=user["id"])
-            ctx.audit(c, user, "revoke_evidence_source", "evidence_source", source_id)
+            _record_explicit_withdrawal(c, current, user, ctx)
             try:
                 return _source_json(c, _source(c, source_id, user["tenant"]))
             except HTTPException as exc:

@@ -294,7 +294,7 @@
     holder.appendChild(element('p', source.verification_notice, 'warning'));
     const intakeBlocked=source.intake_audit_status==='integrity_review_required'||source.intake_history_status==='integrity_review_required';
     if(intakeBlocked)
-      holder.appendChild(element('p','Stored source intake audit requires integrity review. Approval is blocked; withdrawal remains available.','warning'));
+      holder.appendChild(element('p','Stored source intake or withdrawal audit requires integrity review. Approval is blocked; withdrawal remains available.','warning'));
     else if(source.intake_audit_status==='exact_intake_audit_recorded')
       holder.appendChild(element('p','Exact local source intake audit recorded; supplied excerpt not independently verified.','meta'));
     else if(source.intake_audit_status==='legacy_intake_unpinned')

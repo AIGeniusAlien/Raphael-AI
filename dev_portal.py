@@ -445,7 +445,8 @@ def install_dev_portal(app, engine, assessment_generator=None):
     @router.get("/session")
     def session(response: Response, user=Depends(current_user)):
         response.headers["Cache-Control"] = "no-store"
-        return user
+        return {**user, "capabilities": capabilities_for(user["role"]),
+                "capability_policy": "synthetic_development_v1"}
 
     @router.post("/logout")
     def logout(request: Request, response: Response, user=Depends(current_user)):

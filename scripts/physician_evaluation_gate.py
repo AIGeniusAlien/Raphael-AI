@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 
+from scripts.verification_evidence import exact_source_identity, local_report_valid
+
 REQUIRED = (
     "python", "frontend", "chromium", "mobile-structure",
     "mobile-tests", "traceability", "platform-acceptance",
@@ -41,6 +43,12 @@ def evaluate(report):
         reasons.append("Clinical validation flag must remain explicitly false")
     if any(check.get("status") == "failed" for check in by_name.values()):
         reasons.append("One or more additional checks failed")
+    identity = report.get("source_identity")
+    expected_sha = (identity.get("start", {}).get("commit")
+                    if isinstance(identity, dict) and isinstance(identity.get("start"), dict)
+                    else None)
+    if not exact_source_identity(report, expected_sha) or not local_report_valid(report, REQUIRED, expected_sha):
+        reasons.append("Exact clean source identity and execution evidence are required")
     return {
         "status": "ENGINEERING_GATE_PASS" if not reasons else "BLOCKED",
         "reasons": reasons,

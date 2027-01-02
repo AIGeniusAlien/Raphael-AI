@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 
+from scripts.verification_evidence import CI_JOBS, ci_evidence_valid, local_report_valid
+
 # Each entry gives the local engineering checks required for that subset.
 # These are NOT exhaustive real-world acceptance criteria for the subsystem.
 SYSTEMS = {
@@ -23,7 +25,6 @@ SYSTEMS = {
     "clinical_safety_evaluation": ("safety-evaluation", "python"),
     "requirements_and_release_governance": ("traceability", "platform-acceptance"),
 }
-CI_JOBS = ("regression", "ios-simulator", "dependency-audit", "engineering-watch")
 EXTERNAL_GATES = (
     "clinician_adjudicated_multispecialty_validation",
     "radiology_diagnostic_image_model_and_miss_rate_validation",
@@ -41,13 +42,10 @@ def evaluate(local, ci, expected_sha):
     source_valid = isinstance(expected_sha, str) and len(expected_sha) == 40 and all(
         ch in "0123456789abcdefABCDEF" for ch in expected_sha
     )
-    local_valid = (
-        isinstance(local, dict) and local.get("schema_version") == 1
-        and local.get("status") == "passed"
-        and local.get("production_data_used") is False
-        and local.get("clinical_validation") is False
-        and isinstance(local.get("checks"), list)
-    )
+    required_local = sorted({item for requirements in SYSTEMS.values() for item in requirements})
+    # The matrix reports missing subsystem checks individually; do not turn a
+    # missing browser check into a blanket loss of unrelated native evidence.
+    local_valid = local_report_valid(local, (), expected_sha)
     counts = {}
     malformed = False
     if local_valid:
@@ -60,14 +58,7 @@ def evaluate(local, ci, expected_sha):
                 malformed = True
             counts[key] = check.get("status")
     local_valid = local_valid and not malformed
-    ci_valid = (
-        source_valid and isinstance(ci, dict)
-        and ci.get("head_sha") == expected_sha
-        and ci.get("source") == "github_actions_api"
-        and isinstance(ci.get("jobs"), dict)
-        and set(ci["jobs"]) == set(CI_JOBS)
-        and all(ci["jobs"].get(job) == "success" for job in CI_JOBS)
-    )
+    ci_valid = ci_evidence_valid(ci, expected_sha) if source_valid else False
     system_results = {}
     for name, requirements in SYSTEMS.items():
         missing = [item for item in requirements if counts.get(item) != "passed"]

@@ -299,8 +299,13 @@
       holder.appendChild(element('p','Exact local source intake audit recorded; supplied excerpt not independently verified.','meta'));
     else if(source.intake_audit_status==='legacy_intake_unpinned')
       holder.appendChild(element('p','Legacy intake lacks exact original audit binding. Explicit version and permission review is required for pending approval.','warning'));
-    if(source.review_receipt?.status==='exact_review_recorded')
+    if(source.review_receipt?.status==='exact_review_recorded'){
       holder.appendChild(element('p','Exact local review receipt SHA-256: '+source.review_receipt.approval_sha256,'meta'));
+      if(source.review_receipt.audit_status==='exact_approval_audit_recorded')
+        holder.appendChild(element('p','Original local approval audit binds this exact receipt.','meta'));
+      else if(source.review_receipt.audit_status==='legacy_approval_audit_unpinned')
+        holder.appendChild(element('p','Legacy review receipt has a membership-only audit; its original approval digest was not independently pinned.','warning'));
+    }
     else if(source.review_receipt?.status==='explicit_review_required')
       holder.appendChild(element('p','Prior approval has no exact review receipt. Review this version and its permission again, or withdraw it. Retrieval remains blocked until review.','warning'));
     else if(source.review_receipt?.status==='integrity_review_required')

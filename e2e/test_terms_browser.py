@@ -156,6 +156,7 @@ class TermsBrowserTests(unittest.TestCase):
                                 page.get_by_role('button',name='Approve this version for local retrieval').click()
                             self.assertEqual(pending_approval.value.status,200)
                             expect(page.locator('#status')).to_contain_text('Version explicitly reviewed')
+                            expect(page.locator('#source-detail')).to_contain_text('Original local approval audit binds this exact receipt')
                             approved_hits=context.request.post('/api/dev/knowledge/search',data={'query':'quartz'}).json()['results']
                             self.assertEqual({hit['source_id'] for hit in approved_hits},{results[0]['id']})
                             self.assertEqual(context.request.get('/api/dev/knowledge/sources/'+str(results[1]['id'])).json()['status'],'pending')

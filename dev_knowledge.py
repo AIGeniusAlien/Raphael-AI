@@ -209,6 +209,22 @@ class SourceIn(BaseModel):
             raise ValueError("Publication date cannot be in the future.")
         return value
 
+    @model_validator(mode="after")
+    def registered_source_identity(self):
+        """Bind registered evidence families to official registry hosts."""
+        registered_hosts = {
+            "pubmed": {"pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov"},
+            "clinvar": {"www.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov"},
+            "clinicaltrials": {"clinicaltrials.gov", "www.clinicaltrials.gov"},
+        }
+        hosts = registered_hosts.get(self.source_type.lower())
+        if hosts is None:
+            return self
+        host = (urlsplit(self.url).hostname or "").lower().rstrip(".")
+        if host not in hosts and not any(host.endswith("." + allowed) for allowed in hosts):
+            raise ValueError(f"{self.source_type} source must use its authorized registry hostname.")
+        return self
+
 
 class SourcePacketIn(BaseModel):
     model_config = ConfigDict(extra="forbid")

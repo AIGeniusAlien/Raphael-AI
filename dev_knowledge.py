@@ -588,6 +588,7 @@ def _source_json(c, source, include_body=True):
         "last_snapshot_json", "last_snapshot_sha256", "last_version_sha256"}}
     provenance = _provenance(source)
     result["authorization_class"] = _authorization_class(source)
+    result["review_scope"] = _review_scope(source, provenance)
     result["discovery_provenance"] = provenance
     result["metadata_monitor"] = _checked_monitor_state(c, source, provenance)
     if include_body:
@@ -603,6 +604,20 @@ def _authorization_class(source):
     registered = {"pubmed", "clinvar", "clinicaltrials"}
     return "authorized_registry_hostname" if str(source.get("source_type", "")).lower() in registered \
         else "manual_permission_attestation"
+
+def _review_scope(source, provenance):
+    """Expose what the stored review means without implying clinical validation."""
+    if provenance is None:
+        provenance_status = ("not_recorded" if str(source.get("source_type", "")).lower()
+                             in {"pubmed", "clinvar", "clinicaltrials"}
+                             else "not_applicable_for_manual_excerpt")
+    else:
+        provenance_status = ("exact_discovery_snapshot_reviewed" if source.get("status") == "approved"
+                             else "pending")
+    return {
+        "content": "clinician_attested" if source.get("status") == "approved" else "pending",
+        "provenance": provenance_status,
+    }
 
 def _tokens(query):
     return list(dict.fromkeys(re.findall(r"\b\w{2,64}\b", query.lower(), flags=re.UNICODE)))[:20]
